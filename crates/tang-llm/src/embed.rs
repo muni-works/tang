@@ -21,12 +21,22 @@ pub struct Pass {
     /// Reserved positions past `tokens`: `sum(ceil(len / BLOCK) * BLOCK) - tokens`.
     pub padded: usize,
     pub pool: crate::blocks::Counters,
+    /// Requests whose inputs shared this pass (concurrent requests are merged, see
+    /// [`crate::engine::Engine::embed_batch`]); `seqs`/`tokens`/`padded` are the whole pass.
+    pub requests: usize,
+    /// This request's own sequences in the pass.
+    pub own: usize,
+    /// Whether this request's trace records the pass's metrics: exactly one request of the
+    /// pass does, so shared passes aren't counted once per request.
+    pub metered: bool,
 }
 
 /// Where an embeddings request's time went on the worker (see [`crate::telemetry`]): timestamps
 /// only, a few per pass; nothing per token.
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
+    /// Requests merged into this one's worker turn (itself included; 0 if it never ran).
+    pub merged: usize,
     pub tokenize: Option<(SystemTime, SystemTime)>,
     pub passes: Vec<Pass>,
     /// Truncation and L2 normalisation of every vector, summed (on the CPU, after each pass).
@@ -44,6 +54,10 @@ pub fn padding(lens: &[usize], block: usize) -> usize {
 /// ([`crate::blocks::BLOCK`]), so 256 short inputs would hold 256 blocks. Throughput is flat
 /// past a few thousand tokens a pass, so this stays small (~0.9 GB of KV for Qwen3-0.6B).
 pub const PASS_TOKENS: usize = 8192;
+
+/// Most inputs one worker turn merges from concurrent embeddings requests (the first request
+/// always goes, however large). Bounds how long a merged turn holds the worker.
+pub const MERGE_INPUTS: usize = 1024;
 
 /// Truncate to `dims` (Matryoshka) if given, then L2-normalise.
 pub fn finish(mut v: Vec<f32>, dims: Option<usize>) -> Vec<f32> {

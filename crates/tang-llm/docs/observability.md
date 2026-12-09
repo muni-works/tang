@@ -70,10 +70,11 @@ decode step.
 `POST /v1/embeddings` continues an incoming `traceparent` too. Each request is one server span:
 
 ```
-embeddings  (server; gen_ai.request.model, outcome, inputs, tokens, passes, forward_ms)
+embeddings  (server; gen_ai.request.model, outcome, inputs, tokens, passes, forward_ms, merged.requests)
 ├─ queued    priority, queue.wait_ms        arrival → the worker picks it up
 ├─ tokenize  inputs, tokens                 on the model's thread, serially
-├─ forward   pass, sequences, tokens, padded_tokens, kv.allocs, kv.evictions, kv.grows
+├─ wait.merged  merged.requests, wait_ms    merged turn only: behind earlier requests' passes
+├─ forward   pass, sequences, tokens, padded_tokens, shared.requests, own.sequences, kv.*
 ├─ forward   … one per packed pass (at most `embed::PASS_TOKENS` KV positions each)
 └─ pool      normalise_ms                   truncate + L2-normalise, summed, after the last pass
 ```
@@ -89,8 +90,21 @@ embeddings  (server; gen_ai.request.model, outcome, inputs, tokens, passes, forw
   blocks evicted to make room, and device reallocations.
 - The root span ends when the worker replies; JSON encoding and the network are the client
   span's time minus this one.
-- Embeddings requests are one job each on the model's single worker, queued as interactive:
-  concurrent requests wait in `queued`, they are not merged into one pass.
+- Concurrent embeddings requests share passes: when the worker picks one up it also takes the
+  embeddings requests queued right behind it (the run at the front of the queue, so a chat job
+  is never passed; at most `embed::MERGE_INPUTS` inputs a turn) and packs all their inputs, in
+  order, into the same passes. A shared pass appears as a `forward` span in every request it
+  carried, with `sequences`/`tokens`/`padded_tokens` for the whole pass, `shared.requests` the
+  requests in it and `own.sequences` this request's. Each request is answered as soon as its
+  last pass is pooled, and fails alone (bad `dimensions`, an empty or too-long input).
+  In a merged turn every request is tokenized first, so the gap between `queued` and
+  `tokenize` is earlier requests' tokenizing, and `wait.merged` is the later ones' tokenizing
+  plus earlier requests' passes; `queued` and `embed.queue.wait` stop when the turn starts.
+  `TANG_EMBED_GATHER_MS` (default 0) waits that long for more requests to merge; it costs a
+  lone client latency and isn't worth it on what we measured.
+- `tang_llm.embed.pass.*`, `padded_tokens` and `kv.*` are recorded once per pass (by the first
+  request in it), and `passages`/`tokens` once per request, so neither double counts. Per
+  request, `tokens_per_second` is its passes' tokens (all requests') over their wall time.
 
 Spans are built from the request's carried timestamps when it finishes; nothing per token.
 
@@ -116,7 +130,7 @@ Embeddings:
 | `tang_llm.embed.pass.duration` (s) | histogram | | One packed forward. |
 | `tang_llm.embed.pass.sequences` | histogram | | Inputs in that forward (the batch size). |
 | `tang_llm.embed.pass.tokens` | histogram | | Tokens in that forward. |
-| `tang_llm.embed.tokens_per_second` | histogram | | Per request: tokens / its forwards' wall time. |
+| `tang_llm.embed.tokens_per_second` | histogram | | Per request: its forwards' tokens (shared passes: every request's) / their wall time. |
 | `tang_llm.embed.queue.wait` (s) | histogram | | Per request: time queued. `tang_llm.queue.depth` is sampled when it's picked up. |
 | `tang_llm.embed.tokenize.duration` (s) | histogram | | Per request: tokenizing, on the model's thread. |
 | `tang_llm.kv.block_allocs` / `.evictions` / `.grows` | counter | | The KV pool during embeddings passes. |

@@ -1119,48 +1119,163 @@ impl<D: ComputeDevice> Engine<D> {
 
     /// Embed `inputs` (see [`crate::embed`]): their unit vectors, `dims` long if given, and
     /// the tokens they took. Inputs are tokenized with the tokenizer's special tokens, which
-    /// for Qwen3-Embedding appends the `<|endoftext|>` that is pooled.
+    /// for Qwen3-Embedding appends the `<|endoftext|>` that is pooled. One request of
+    /// [`embed_batch`](Self::embed_batch).
     pub fn embed(
         &self,
         inputs: &[String],
         dims: Option<usize>,
         stats: &mut crate::embed::Stats,
     ) -> Result<(Vec<Vec<f32>>, usize)> {
+        let mut out = None;
+        self.embed_batch(&[(inputs, dims)], &mut |_, r, st| {
+            *stats = st;
+            out = Some(r);
+        });
+        out.expect("embed_batch answers every request")
+    }
+
+    /// Embed several requests' inputs together: each request is checked and tokenized on its
+    /// own (a bad one fails alone), then all their sequences are packed, in request order,
+    /// into passes of at most [`crate::embed::PASS_TOKENS`] KV positions. `done(i, result,
+    /// stats)` is called for request `i` as soon as its last pass is pooled, so a request at
+    /// the front doesn't wait for the ones behind it. A pass that fails fails every request
+    /// with rows in it. Each request's stats carry every pass it had rows in.
+    pub fn embed_batch(
+        &self,
+        reqs: &[(&[String], Option<usize>)],
+        done: &mut dyn FnMut(usize, Result<(Vec<Vec<f32>>, usize)>, crate::embed::Stats),
+    ) {
+        use crate::embed::Stats;
         use std::time::{Instant, SystemTime};
-        crate::embed::check_dims(dims, self.model.cfg.hidden_size)?;
-        let t0 = SystemTime::now();
-        let ids: Vec<Vec<u32>> = inputs
+        let max_ctx = self.model.max_ctx();
+        // Per request: its token ids, or why it fails.
+        let mut stats: Vec<Stats> = reqs
             .iter()
-            .map(|t| {
-                self.tok
-                    .encode(t.as_str(), true)
-                    .map(|e| e.get_ids().to_vec())
-                    .map_err(|e| anyhow!("tokenizer: {e}"))
+            .map(|_| Stats {
+                merged: reqs.len(),
+                ..Stats::default()
             })
-            .collect::<Result<_>>()?;
-        stats.tokenize = Some((t0, SystemTime::now()));
-        let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
-        stats.inputs = inputs.len();
-        stats.tokens = lens.iter().sum();
-        let budget = crate::embed::PASS_TOKENS.min(self.model.max_ctx());
-        let mut out = Vec::with_capacity(inputs.len());
+            .collect();
+        let mut ids: Vec<Option<Vec<Vec<u32>>>> = Vec::with_capacity(reqs.len());
+        for (i, (inputs, dims)) in reqs.iter().enumerate() {
+            let t0 = SystemTime::now();
+            let r = crate::embed::check_dims(*dims, self.model.cfg.hidden_size).and_then(|()| {
+                inputs
+                    .iter()
+                    .map(|t| {
+                        let v = self
+                            .tok
+                            .encode(t.as_str(), true)
+                            .map(|e| e.get_ids().to_vec())
+                            .map_err(|e| anyhow!("tokenizer: {e}"))?;
+                        anyhow::ensure!(!v.is_empty(), "empty input");
+                        anyhow::ensure!(
+                            v.len() <= max_ctx,
+                            "input of {} tokens is past the context ({max_ctx})",
+                            v.len()
+                        );
+                        Ok(v)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            });
+            let st = &mut stats[i];
+            match r {
+                Ok(v) => {
+                    st.tokenize = Some((t0, SystemTime::now()));
+                    st.inputs = inputs.len();
+                    st.tokens = v.iter().map(Vec::len).sum();
+                    ids.push(Some(v));
+                }
+                Err(e) => {
+                    done(i, Err(e), std::mem::take(st));
+                    ids.push(None);
+                }
+            }
+        }
+        // Every good sequence, in request order: (request, its ids).
+        let seqs: Vec<(usize, &[u32])> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.as_ref().map(|v| (i, v)))
+            .flat_map(|(i, v)| v.iter().map(move |s| (i, s.as_slice())))
+            .collect();
+        // Where each request's rows end in `seqs` (a request with no inputs ends at once).
+        let mut last: Vec<Option<usize>> = vec![None; reqs.len()];
+        for (k, &(i, _)) in seqs.iter().enumerate() {
+            last[i] = Some(k);
+        }
+        let mut out: Vec<Vec<Vec<f32>>> = reqs.iter().map(|_| Vec::new()).collect();
+        let mut failed: Vec<Option<String>> = vec![None; reqs.len()];
+        for (i, v) in ids.iter().enumerate() {
+            if v.as_ref().is_some_and(Vec::is_empty) {
+                done(i, Ok((Vec::new(), 0)), std::mem::take(&mut stats[i]));
+            }
+        }
+        let lens: Vec<usize> = seqs.iter().map(|s| s.1.len()).collect();
+        let budget = crate::embed::PASS_TOKENS.min(max_ctx);
         for r in crate::embed::passes(&lens, budget, crate::blocks::BLOCK) {
-            let seqs: Vec<&[u32]> = ids[r.clone()].iter().map(Vec::as_slice).collect();
+            let batch: Vec<&[u32]> = seqs[r.clone()].iter().map(|s| s.1).collect();
             let (start, pool) = (SystemTime::now(), self.model.pool_counters());
-            let vecs = self.model.embed_last(&seqs)?;
-            stats.passes.push(crate::embed::Pass {
+            let res = self.model.embed_last(&batch);
+            let pass = crate::embed::Pass {
                 start,
                 end: SystemTime::now(),
-                seqs: seqs.len(),
+                seqs: batch.len(),
                 tokens: lens[r.clone()].iter().sum(),
-                padded: crate::embed::padding(&lens[r], crate::blocks::BLOCK),
+                padded: crate::embed::padding(&lens[r.clone()], crate::blocks::BLOCK),
                 pool: self.model.pool_counters() - pool,
-            });
-            let f = Instant::now();
-            out.extend(vecs.into_iter().map(|v| crate::embed::finish(v, dims)));
-            stats.finish_secs += f.elapsed().as_secs_f64();
+                requests: 0,
+                own: 0,
+                metered: false,
+            };
+            // The requests in this pass, in order, with their sequence counts.
+            let mut who: Vec<(usize, usize)> = Vec::new();
+            for &(i, _) in &seqs[r.clone()] {
+                match who.last_mut() {
+                    Some((j, n)) if *j == i => *n += 1,
+                    _ => who.push((i, 1)),
+                }
+            }
+            for (k, &(i, own)) in who.iter().enumerate() {
+                stats[i].passes.push(crate::embed::Pass {
+                    requests: who.len(),
+                    own,
+                    metered: k == 0,
+                    ..pass
+                });
+            }
+            match res {
+                Ok(vecs) => {
+                    for (&(i, _), v) in seqs[r.clone()].iter().zip(vecs) {
+                        if failed[i].is_some() {
+                            continue;
+                        }
+                        let f = Instant::now();
+                        out[i].push(crate::embed::finish(v, reqs[i].1));
+                        stats[i].finish_secs += f.elapsed().as_secs_f64();
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    for &(i, _) in &who {
+                        failed[i].get_or_insert_with(|| msg.clone());
+                    }
+                }
+            }
+            // Answer the requests whose last row was in this pass.
+            for &(i, _) in &who {
+                if last[i].is_some_and(|l| l >= r.end) {
+                    continue;
+                }
+                let st = std::mem::take(&mut stats[i]);
+                let res = match failed[i].take() {
+                    Some(m) => Err(anyhow!(m)),
+                    None => Ok((std::mem::take(&mut out[i]), st.tokens)),
+                };
+                done(i, res, st);
+            }
         }
-        Ok((out, stats.tokens))
     }
 
     /// Tokens `text` takes as plain text (as a message's content would).
