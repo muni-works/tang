@@ -989,6 +989,10 @@ impl CudaComputeDevice {
         }
         let bf16 = Self::kv_bf16(k_pool, v_pool);
         let rows: usize = segs.iter().map(|s| s.1 + s.2).max()?;
+        // Grid y limits: rows for the prep, sequences on z for the attention.
+        if rows > 65535 || segs.len() > 65535 {
+            return None;
+        }
         let longest = segs.iter().map(|s| s.2).max()?;
         let mut ids = Vec::new();
         let mut meta = Vec::with_capacity(segs.len() * 3);
