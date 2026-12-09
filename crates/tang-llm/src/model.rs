@@ -1351,9 +1351,9 @@ impl<D: ComputeDevice> Model<D> {
                 Some(dev.alloc_uninit_f32(s * qd))
             };
             let mut single = None;
-            // Packed embedding batches: every sequence's attention in one call (each from
-            // position 0 of a fresh cache), its queries gathered into `qall` first.
-            let mut qall = (pack
+            // Packed embedding batches: every sequence's prep and attention in one call
+            // (each from position 0 of a fresh cache), when the device has it.
+            let segs_att = (pack
                 && causal
                 && skip == 0
                 && seqs.len() > 1
@@ -1362,7 +1362,37 @@ impl<D: ComputeDevice> Model<D> {
                 && own_rope.iter().all(Option::is_none)
                 && seqs.iter().all(|q| q.2 == 0)
                 && self.kvcomp.lock().unwrap().is_none())
-            .then(|| dev.alloc_uninit_f32(s * qd));
+            .then(|| {
+                let segs: Vec<_> = seqs
+                    .iter()
+                    .map(|(ids, table, _, n, row)| {
+                        let pages = tang_compute::Pages {
+                            ids,
+                            table,
+                            block: BLOCK,
+                        };
+                        (pages, *row, *n)
+                    })
+                    .collect();
+                dev.attention_paged_segs(
+                    &qkv,
+                    w.q_norm.as_ref(),
+                    w.k_norm.as_ref(),
+                    cos,
+                    sin,
+                    kp,
+                    vp,
+                    &segs,
+                    (nh, nkv, hd),
+                    eps,
+                    query_scale,
+                )
+            })
+            .flatten();
+            let done = segs_att.is_some();
+            if done {
+                att = segs_att;
+            }
             if let Some((tables, offsets, positions, pos)) = fuse {
                 let w3 = qd + 2 * kvd;
                 let lead;
@@ -1410,7 +1440,11 @@ impl<D: ComputeDevice> Model<D> {
                     None => single = Some(o),
                 }
             }
-            for (si, (ids, table, pos, n, row)) in seqs.iter().enumerate().skip(skip) {
+            for (si, (ids, table, pos, n, row)) in
+                seqs.iter()
+                    .enumerate()
+                    .skip(if done { seqs.len() } else { skip })
+            {
                 let (cos, sin) = own_rope[si].unwrap_or((cos, sin));
                 let pages = tang_compute::Pages {
                     ids,
@@ -1441,10 +1475,6 @@ impl<D: ComputeDevice> Model<D> {
                 );
                 if query_scale != 1.0 {
                     dev.scale_buffer(&mut q, query_scale);
-                }
-                if let Some(all) = qall.as_mut() {
-                    dev.write_into(all, row * qd, &q);
-                    continue;
                 }
                 if let Some(kc) = self.kvcomp.lock().unwrap().as_ref() {
                     self.restore_kv(kc, l, kp, vp, table);
@@ -1481,44 +1511,6 @@ impl<D: ComputeDevice> Model<D> {
                     Some(all) => dev.write_into(all, row * qd, &o),
                     None => single = Some(o),
                 }
-            }
-            if let Some(qall) = qall {
-                let segs: Vec<_> = seqs
-                    .iter()
-                    .map(|(ids, table, _, n, row)| {
-                        let pages = tang_compute::Pages {
-                            ids,
-                            table,
-                            block: BLOCK,
-                        };
-                        (pages, *row, *n)
-                    })
-                    .collect();
-                att = match dev.kv_attention_paged_segs(&qall, kp, vp, &segs, (nh, nkv, hd)) {
-                    Some(o) => Some(o),
-                    None => {
-                        let mut all = dev.alloc_uninit_f32(s * qd);
-                        for (pages, row, n) in &segs {
-                            let q = dev.slice_buffer(&qall, row * qd, n * qd);
-                            let o = ops.kv_attention_paged(
-                                dev,
-                                &crate::ext::PagedAttention {
-                                    q: &q,
-                                    k_pool: kp,
-                                    v_pool: vp,
-                                    pages,
-                                    start: 0,
-                                    rows: *n,
-                                    heads: (nh, nkv, hd),
-                                    window: 0,
-                                    causal: true,
-                                },
-                            );
-                            dev.write_into(&mut all, row * qd, &o);
-                        }
-                        Some(all)
-                    }
-                };
             }
             let att = att.or(single).expect("a part");
             let mut o = self.linear_rows(&att, &w.wo, &groups, qd, h);

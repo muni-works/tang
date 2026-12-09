@@ -1145,18 +1145,26 @@ pub trait ComputeDevice: Send + 'static {
         )
     }
 
-    /// Causal attention for several whole sequences in one call (embedding batches): sequence
-    /// `i` holds rows `segs[i].1 .. segs[i].1 + segs[i].2` of `q` (`[rows, nh * hd]`, already
-    /// scaled as [`kv_attention_paged`](Self::kv_attention_paged) wants), its keys at positions
-    /// `0..len` of its pages, no window. `None`: not implemented here; call
-    /// `kv_attention_paged` per sequence.
-    fn kv_attention_paged_segs(
+    /// Attention for several whole sequences in one call (embedding batches): what
+    /// [`attention_prep_paged`](Self::attention_prep_paged), a `query_scale` and causal
+    /// [`kv_attention_paged`](Self::kv_attention_paged) do for each, with no window. Sequence
+    /// `i` is rows `segs[i].1 .. segs[i].1 + segs[i].2` of `qkv`, written at positions
+    /// `0..len` of its pages. Returns the attention output for every row, or `None` when not
+    /// implemented here (do it per sequence).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_paged_segs(
         &self,
-        _q: &Self::Buffer,
-        _k_pool: &Self::Buffer,
-        _v_pool: &Self::Buffer,
+        _qkv: &Self::Buffer,
+        _q_norm: Option<&Self::Buffer>,
+        _k_norm: Option<&Self::Buffer>,
+        _cos: &Self::Buffer,
+        _sin: &Self::Buffer,
+        _k_pool: &mut Self::Buffer,
+        _v_pool: &mut Self::Buffer,
         _segs: &[(Pages<Self::Buffer>, usize, usize)],
         _shape: (usize, usize, usize),
+        _eps: f32,
+        _query_scale: f32,
     ) -> Option<Self::Buffer> {
         None
     }

@@ -911,47 +911,95 @@ impl CudaComputeDevice {
     /// Attention over a KV cache (see `ComputeDevice::kv_attention_window`): split-KV for
     /// decode, tiled for batches. `bidir`: every query sees the whole batch.
     #[allow(clippy::too_many_arguments)]
-    /// [`crate::ComputeDevice::kv_attention_paged_segs`]: `attn_prefill_segs`, one launch for
-    /// every sequence. None when the shape or the pages don't fit the kernel.
+    /// [`crate::ComputeDevice::attention_paged_segs`]: one `attention_prep_rows` launch over
+    /// every row (each at its index in its own sequence), then one `attn_prefill_segs`. None
+    /// when the shape, precision or pages don't fit the kernels.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn attention_segs_llm(
         &self,
-        q: &CudaBuffer,
-        k: &CudaBuffer,
-        v: &CudaBuffer,
+        qkv: &CudaBuffer,
+        q_norm: Option<&CudaBuffer>,
+        k_norm: Option<&CudaBuffer>,
+        cos: &CudaBuffer,
+        sin: &CudaBuffer,
+        k_pool: &mut CudaBuffer,
+        v_pool: &mut CudaBuffer,
         segs: &[(crate::Pages<CudaBuffer>, usize, usize)],
-        (nh, nkv, d): (usize, usize, usize),
+        (nh, nkv, hd): (usize, usize, usize),
+        eps: f32,
+        query_scale: f32,
     ) -> Option<CudaBuffer> {
-        let first = segs.first()?;
-        let sh = first.0.shift();
-        if d > 128 || nh % nkv != 0 || segs.iter().any(|s| s.0.shift() != sh || s.2 == 0) {
+        let sh = segs.first()?.0.shift();
+        if qkv.is_bf16()
+            || hd % 2 != 0
+            || hd > 128
+            || nh % nkv != 0
+            || segs.iter().any(|s| s.0.shift() != sh || s.2 == 0)
+        {
             return None;
         }
-        let mut tq = None;
-        let q = self.as_f32(q, &mut tq);
-        let bf16 = Self::kv_bf16(k, v);
+        let bf16 = Self::kv_bf16(k_pool, v_pool);
         let rows: usize = segs.iter().map(|s| s.1 + s.2).max()?;
         let longest = segs.iter().map(|s| s.2).max()?;
         let mut ids = Vec::new();
         let mut meta = Vec::with_capacity(segs.len() * 3);
+        let (mut rp, mut rt) = (vec![0u32; rows], vec![0u32; rows]);
         for (pages, row, len) in segs {
-            meta.extend([*row as u32, *len as u32, ids.len() as u32]);
+            let off = ids.len() as u32;
+            meta.extend([*row as u32, *len as u32, off]);
+            for t in 0..*len {
+                rp[row + t] = t as u32;
+                rt[row + t] = off;
+            }
             ids.extend_from_slice(pages.ids);
         }
-        let table = self.upload_u32(&ids);
-        let meta = self.upload_u32(&meta);
-        let mut out = self.pool_alloc_uninit_f32(rows * nh * d);
+        let (table, meta) = (self.upload_u32(&ids), self.upload_u32(&meta));
+        let (rp, rt) = (self.upload_u32(&rp), self.upload_u32(&rt));
+        let (nh_u, nkv_u, hd_u) = (nh as u32, nkv as u32, hd as u32);
+
+        let mut q = self.pool_alloc_uninit_f32(rows * nh * hd);
+        let f = self.kv_func(llm_cuda::ATTN_PREP_CUDA, "attention_prep_rows", bf16);
+        let (qn, kn) = (q_norm.unwrap_or(qkv), k_norm.unwrap_or(qkv));
+        let (has_qn, has_kn) = (q_norm.is_some() as u32, k_norm.is_some() as u32);
+        let mut lb = self.stream.launch_builder(&f);
+        lb.arg(qkv.f32_data())
+            .arg(qn.f32_data())
+            .arg(kn.f32_data())
+            .arg(cos.f32_data())
+            .arg(sin.f32_data())
+            .arg(q.f32_data_mut());
+        kv_arg_mut(&mut lb, k_pool);
+        kv_arg_mut(&mut lb, v_pool);
+        unsafe {
+            lb.arg(&nh_u)
+                .arg(&nkv_u)
+                .arg(&hd_u)
+                .arg(&eps)
+                .arg(&has_qn)
+                .arg(&has_kn)
+                .arg(table.f32_data())
+                .arg(&sh)
+                .arg(rp.f32_data())
+                .arg(rt.f32_data())
+                .launch(blocks((nh + 2 * nkv, rows, 1), 32))
+                .unwrap();
+        }
+        if query_scale != 1.0 {
+            crate::ComputeDevice::scale_buffer(self, &mut q, query_scale);
+        }
+
+        let mut out = self.pool_alloc_uninit_f32(rows * nh * hd);
         let bq: u32 = 32;
-        let (nh_u, nkv_u, d_u) = (nh as u32, nkv as u32, d as u32);
         let f = self.kv_func(llm_cuda::ATTENTION_CUDA, "attn_prefill_segs", bf16);
         let mut lb = self.stream.launch_builder(&f);
         lb.arg(q.f32_data());
-        kv_arg(&mut lb, k);
-        kv_arg(&mut lb, v);
+        kv_arg(&mut lb, k_pool);
+        kv_arg(&mut lb, v_pool);
         unsafe {
             lb.arg(out.f32_data_mut())
                 .arg(&nh_u)
                 .arg(&nkv_u)
-                .arg(&d_u)
+                .arg(&hd_u)
                 .arg(&bq)
                 .arg(table.f32_data())
                 .arg(&sh)
