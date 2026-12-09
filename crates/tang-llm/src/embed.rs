@@ -111,7 +111,8 @@ mod tests {
 
     #[test]
     fn padding_rounds_to_blocks() {
-        assert_eq!(padding(&[1, 16, 17], 16), 15 + 0 + 15);
+        // 1 -> 16 (15 pad), 16 -> 16 (0), 17 -> 32 (15)
+        assert_eq!(padding(&[1, 16, 17], 16), 30);
         assert_eq!(padding(&[], 16), 0);
     }
 
