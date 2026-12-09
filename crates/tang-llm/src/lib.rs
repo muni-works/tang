@@ -14,6 +14,7 @@ pub mod config;
 pub mod dit;
 pub mod draft;
 pub mod draft_model;
+pub mod embed;
 pub mod engine;
 pub mod ext;
 pub mod flash;

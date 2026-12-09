@@ -71,6 +71,12 @@ enum Job {
     Unload {
         reply: oneshot::Sender<Reply>,
     },
+    /// `POST /v1/embeddings`: unit vectors for `inputs`, the tokens they took, and the model.
+    Embed {
+        inputs: Vec<String>,
+        dims: Option<usize>,
+        reply: oneshot::Sender<Result<(Vec<Vec<f32>>, usize, String), String>>,
+    },
 }
 
 /// A request's first run, when it gave way part way through its prefill.
@@ -181,6 +187,15 @@ pub trait Backend {
         on: &mut dyn FnMut(Piece) -> bool,
     ) -> anyhow::Result<(Finish, Usage)>;
     fn context_window(&self) -> usize;
+    /// Embed `inputs` ([`crate::embed`]): unit vectors (`dims` long if given) and the tokens
+    /// they took. Backends without an embedding pass say so.
+    fn embed(
+        &mut self,
+        _inputs: &[String],
+        _dims: Option<usize>,
+    ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+        anyhow::bail!("this backend doesn't serve embeddings")
+    }
     fn vision(&self) -> bool {
         false
     }
@@ -345,6 +360,13 @@ impl<D: ComputeDevice + 'static> Backend for Engine<D> {
     }
     fn context_window(&self) -> usize {
         Engine::context_window(self)
+    }
+    fn embed(
+        &mut self,
+        inputs: &[String],
+        dims: Option<usize>,
+    ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+        Engine::embed(self, inputs, dims)
     }
     fn vision(&self) -> bool {
         self.model.sees_images()
@@ -585,6 +607,7 @@ fn router(
     let mut api = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/prefill", post(prefill))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/models", get(models))
         .route("/props", get(props))
         .route("/node", get(node_info))
@@ -768,6 +791,23 @@ where
                             StatusCode::BAD_REQUEST,
                             "this backend has a fixed model; restart to change it".into(),
                         ))
+                    };
+                    let _ = reply.send(result);
+                }
+                Job::Embed {
+                    inputs,
+                    dims,
+                    reply,
+                } => {
+                    if reply.is_closed() {
+                        return;
+                    }
+                    let result = match &mut self.engine {
+                        None => Err("no model loaded".to_string()),
+                        Some((name, e)) => e
+                            .embed(&inputs, dims)
+                            .map(|(v, n)| (v, n, name.clone()))
+                            .map_err(|e| format!("{e:#}")),
                     };
                     let _ = reply.send(result);
                 }
@@ -2909,6 +2949,90 @@ fn usage_json(u: &Usage) -> Value {
     })
 }
 
+/// `POST /v1/embeddings` (OpenAI): `input` a string or an array of strings, `dimensions`
+/// optional (Matryoshka truncation, then re-normalised), `encoding_format` `float` or
+/// `base64` (little-endian f32). Token-id inputs aren't taken.
+async fn embeddings(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let (inputs, dims, base64) = match parse_embeddings(&body) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let (tx, rx) = oneshot::channel();
+    app.node.queue.push(
+        Priority::Interactive,
+        None,
+        Job::Embed {
+            inputs,
+            dims,
+            reply: tx,
+        },
+    );
+    let (vecs, tokens, model) = match rx.await {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) if e.starts_with("dimensions") || e.contains("past the context") => {
+            return error(StatusCode::BAD_REQUEST, e)
+        }
+        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"),
+    };
+    Json(embeddings_json(&vecs, tokens, &model, base64)).into_response()
+}
+
+/// An embeddings body's inputs, `dimensions` and whether it wants base64.
+fn parse_embeddings(body: &Value) -> Result<(Vec<String>, Option<usize>, bool), String> {
+    let inputs: Vec<String> = match &body["input"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) if !a.is_empty() => a
+            .iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<_>>()
+            .ok_or("input must be a string or an array of strings")?,
+        _ => return Err("input must be a string or a non-empty array of strings".into()),
+    };
+    if inputs.iter().any(String::is_empty) {
+        return Err("input must not contain empty strings".into());
+    }
+    let dims = match &body["dimensions"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|&d| d > 0)
+                .ok_or("dimensions must be a positive integer")? as usize,
+        ),
+    };
+    let base64 = match body["encoding_format"].as_str() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(f) => return Err(format!("unknown encoding_format {f:?}")),
+    };
+    Ok((inputs, dims, base64))
+}
+
+fn embeddings_json(vecs: &[Vec<f32>], tokens: usize, model: &str, base64: bool) -> Value {
+    let data: Vec<Value> = vecs
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let embedding = if base64 {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                json!(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes
+                ))
+            } else {
+                json!(v)
+            };
+            json!({ "object": "embedding", "index": i, "embedding": embedding })
+        })
+        .collect();
+    json!({
+        "object": "list",
+        "data": data,
+        "model": model,
+        "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
+    })
+}
+
 /// Prefill a chat completion body without generating: `{usage}` once the cache holds it.
 async fn prefill(
     State(app): State<App>,
@@ -3127,6 +3251,44 @@ async fn collect_response(
 }
 
 /// Pairing and the gate end to end, over HTTP, with a Rust client doing the client's side.
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod embeddings_tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_bodies() {
+        let (i, d, b) = parse_embeddings(&json!({"input": "hi"})).unwrap();
+        assert_eq!((i, d, b), (vec!["hi".to_string()], None, false));
+        let (i, d, b) = parse_embeddings(
+            &json!({"input": ["a", "b"], "dimensions": 256, "encoding_format": "base64"}),
+        )
+        .unwrap();
+        assert_eq!((i.len(), d, b), (2, Some(256), true));
+        for bad in [
+            json!({}),
+            json!({"input": []}),
+            json!({"input": [1, 2]}),
+            json!({"input": ""}),
+            json!({"input": "x", "dimensions": 0}),
+            json!({"input": "x", "encoding_format": "int8"}),
+        ] {
+            assert!(parse_embeddings(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn answers_in_the_openai_shape() {
+        let v = embeddings_json(&[vec![1.0, 0.0], vec![0.0, 1.0]], 7, "m", false);
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][1]["embedding"], json!([0.0, 1.0]));
+        assert_eq!(v["usage"]["prompt_tokens"], 7);
+        let b = embeddings_json(&[vec![1.0]], 1, "m", true);
+        assert_eq!(b["data"][0]["embedding"], "AACAPw==");
+    }
+}
+
 #[cfg(test)]
 mod node_auth {
     use super::{App, Node, NodeState, Queue};

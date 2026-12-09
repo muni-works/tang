@@ -1117,6 +1117,32 @@ impl<D: ComputeDevice> Engine<D> {
         self.model.max_ctx()
     }
 
+    /// Embed `inputs` (see [`crate::embed`]): their unit vectors, `dims` long if given, and
+    /// the tokens they took. Inputs are tokenized with the tokenizer's special tokens, which
+    /// for Qwen3-Embedding appends the `<|endoftext|>` that is pooled.
+    pub fn embed(&self, inputs: &[String], dims: Option<usize>) -> Result<(Vec<Vec<f32>>, usize)> {
+        crate::embed::check_dims(dims, self.model.cfg.hidden_size)?;
+        let ids: Vec<Vec<u32>> = inputs
+            .iter()
+            .map(|t| {
+                self.tok
+                    .encode(t.as_str(), true)
+                    .map(|e| e.get_ids().to_vec())
+                    .map_err(|e| anyhow!("tokenizer: {e}"))
+            })
+            .collect::<Result<_>>()?;
+        let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
+        let budget = crate::embed::PASS_TOKENS.min(self.model.max_ctx());
+        let mut out = Vec::with_capacity(inputs.len());
+        for r in crate::embed::passes(&lens, budget) {
+            let seqs: Vec<&[u32]> = ids[r].iter().map(Vec::as_slice).collect();
+            for v in self.model.embed_last(&seqs)? {
+                out.push(crate::embed::finish(v, dims));
+            }
+        }
+        Ok((out, lens.iter().sum()))
+    }
+
     /// Tokens `text` takes as plain text (as a message's content would).
     pub fn count_tokens(&self, text: &str) -> Result<usize> {
         Ok(self.shield.plain(&self.tok, text)?.len())
