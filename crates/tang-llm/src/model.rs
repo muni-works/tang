@@ -177,6 +177,9 @@ impl<D: ComputeDevice> Model<D> {
                 "language_model.model.".into(),
                 "language_model.lm_head.weight".into(),
             )
+        } else if !has("model.embed_tokens") && has("embed_tokens") {
+            // sentence-transformers checkpoints (Qwen3-Embedding) save the bare decoder.
+            ("".into(), "lm_head.weight".into())
         } else {
             ("model.".into(), "lm_head.weight".into())
         };
@@ -843,6 +846,53 @@ impl<D: ComputeDevice> Model<D> {
         self.forward_layers(x, tokens, cache, all, causal, false, &[])
     }
 
+    /// Sentence embeddings (Qwen3-Embedding): each sequence through every layer causally,
+    /// in one pass with every row in the same matmuls, then its last token's hidden state
+    /// after the final norm (last-token pooling; no head). Raw, not normalised: see
+    /// [`crate::embed::finish`]. Each sequence gets a fresh cache, released on return.
+    pub fn embed_last(&self, seqs: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        anyhow::ensure!(!seqs.is_empty(), "no inputs");
+        for t in seqs {
+            anyhow::ensure!(!t.is_empty(), "empty input");
+            anyhow::ensure!(
+                t.len() <= self.max_ctx,
+                "input of {} tokens is past the context ({})",
+                t.len(),
+                self.max_ctx
+            );
+        }
+        let (h, eps) = (self.cfg.hidden_size, self.cfg.rms_norm_eps);
+        let tokens: Vec<u32> = seqs.iter().flat_map(|t| t.iter().copied()).collect();
+        let mut x = self.embed(&tokens)?;
+        let mut caches: Vec<Cache<D::Buffer>> = seqs.iter().map(|_| self.new_cache()).collect();
+        let mut parts: Vec<(&mut Cache<D::Buffer>, usize)> = caches
+            .iter_mut()
+            .zip(seqs)
+            .map(|(c, t)| (c, t.len()))
+            .collect();
+        self.decode_layers_ds(
+            &mut x,
+            &mut parts,
+            true,
+            self.layers.len(),
+            false,
+            &[],
+            true,
+        )?;
+        drop(parts);
+        let mut last = self.dev.alloc_uninit_f32(seqs.len() * h);
+        let mut at = 0;
+        for (i, t) in seqs.iter().enumerate() {
+            at += t.len();
+            let row = self.dev.slice_buffer(&x, (at - 1) * h, h);
+            self.dev.write_into(&mut last, i * h, &row);
+        }
+        let out = self
+            .dev
+            .download(&self.dev.rms_norm(&last, &self.norm, seqs.len(), h, eps));
+        Ok(out.chunks(h).map(<[f32]>::to_vec).collect())
+    }
+
     /// `forward_hidden`; `bound` waits for the GPU every few layers on large pieces, so
     /// multimodal and conditioning prefill don't retain every temporary at once.
     #[allow(clippy::too_many_arguments)]
@@ -873,6 +923,7 @@ impl<D: ComputeDevice> Model<D> {
             self.layers.len(),
             bound,
             deepstack,
+            false,
         )?;
         let (rows, x) = if all {
             (s, x)
@@ -1138,7 +1189,7 @@ impl<D: ComputeDevice> Model<D> {
         layer_limit: usize,
         bound: bool,
     ) -> Result<()> {
-        self.decode_layers_ds(x, parts, causal, layer_limit, bound, &[])
+        self.decode_layers_ds(x, parts, causal, layer_limit, bound, &[], false)
     }
 
     /// [`decode_layers`](Self::decode_layers), adding `deepstack[l]` to the hidden states after
@@ -1153,6 +1204,7 @@ impl<D: ComputeDevice> Model<D> {
         layer_limit: usize,
         bound: bool,
         deepstack: &[D::Buffer],
+        pack: bool,
     ) -> Result<()> {
         anyhow::ensure!(
             self.external.is_none(),
@@ -1190,7 +1242,8 @@ impl<D: ComputeDevice> Model<D> {
             .iter()
             .map(|m| m.as_ref().map(|m| (&m.cos, &m.sin)))
             .collect();
-        let r = self.decode_layers_inner(x, parts, causal, layer_limit, bound, deepstack, &rows);
+        let r =
+            self.decode_layers_inner(x, parts, causal, layer_limit, bound, deepstack, &rows, pack);
         drop(rows);
         for ((cache, _), m) in parts.iter_mut().zip(lent) {
             cache.mrope = m;
@@ -1208,6 +1261,7 @@ impl<D: ComputeDevice> Model<D> {
         bound: bool,
         deepstack: &[D::Buffer],
         own_rope: &[Option<(&D::Buffer, &D::Buffer)>],
+        pack: bool,
     ) -> Result<()> {
         let c = &self.cfg;
         let dev = &self.dev;
@@ -1234,7 +1288,13 @@ impl<D: ComputeDevice> Model<D> {
             seqs.push((ids, table, pos, *n, row));
             row += *n;
         }
-        let groups = row_groups(&seqs.iter().map(|q| q.3).collect::<Vec<_>>());
+        // `pack`: every row in one matmul (embedding batches, where no row's numbers need to
+        // match a decode's); otherwise long parts alone (see `row_groups`).
+        let groups = if pack {
+            vec![(0, s)]
+        } else {
+            row_groups(&seqs.iter().map(|q| q.3).collect::<Vec<_>>())
+        };
         // Leading one-token parts (batched decode) attend in one call per layer.
         let singles = if causal {
             seqs.iter()
@@ -1833,6 +1893,34 @@ mod conditioning_tests {
         }
         m.lm_head = Some(dev.upload(&fill(8)));
         m
+    }
+
+    #[test]
+    fn embeddings_are_the_last_rows_hidden_state_alone_or_batched() {
+        let m = mixed_model();
+        let head = m.dev.download(m.lm_head.as_ref().unwrap());
+        let seqs: [&[u32]; 4] = [
+            &[0, 1, 1],
+            &[1],
+            &[1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1],
+            &[0, 0],
+        ];
+        let batched = m.embed_last(&seqs).unwrap();
+        for (i, t) in seqs.iter().enumerate() {
+            let alone = m.embed_last(&[t]).unwrap().remove(0);
+            assert_eq!(alone.len(), 4);
+            for (a, b) in batched[i].iter().zip(&alone) {
+                assert!((a - b).abs() < 1e-5, "seq {i}: {a} vs {b}");
+            }
+            // The head over the pooled state is the forward's last-token logits.
+            let logits = m.forward(t, &mut m.new_cache(), false).unwrap();
+            for (v, l) in logits.iter().enumerate() {
+                let dot: f32 = (0..4).map(|k| head[v * 4 + k] * alone[k]).sum();
+                assert!((dot - l).abs() < 1e-4, "seq {i} logit {v}: {dot} vs {l}");
+            }
+        }
+        // The caches went back to the pool.
+        assert_eq!(blocks::lock(&m.pool).stats().used, 0);
     }
 
     #[test]

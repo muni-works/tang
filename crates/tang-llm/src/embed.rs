@@ -1,0 +1,85 @@
+//! Text embeddings (Qwen3-Embedding; the text side of Qwen3-VL-Embedding): last-token pooling
+//! over the final hidden states ([`crate::model::Model::embed_last`]), L2-normalised, with
+//! optional Matryoshka truncation. Served as OpenAI's `POST /v1/embeddings`.
+//!
+//! Inputs are embedded verbatim, with the tokenizer's special tokens (Qwen3-Embedding's appends
+//! `<|endoftext|>`, the token pooled). Queries want the model card's instruction prefix,
+//! `Instruct: {task}\nQuery:{query}`; documents go in bare. The client adds it.
+
+use anyhow::Result;
+
+/// Most tokens in one forward pass; larger batches go in several.
+pub const PASS_TOKENS: usize = 16384;
+
+/// Truncate to `dims` (Matryoshka) if given, then L2-normalise.
+pub fn finish(mut v: Vec<f32>, dims: Option<usize>) -> Vec<f32> {
+    if let Some(d) = dims {
+        v.truncate(d);
+    }
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 0.0 {
+        v.iter_mut().for_each(|x| *x /= n);
+    }
+    v
+}
+
+/// Check a request's `dimensions` against the model's width.
+pub fn check_dims(dims: Option<usize>, hidden: usize) -> Result<()> {
+    if let Some(d) = dims {
+        anyhow::ensure!(
+            d > 0 && d <= hidden,
+            "dimensions must be between 1 and {hidden}"
+        );
+    }
+    Ok(())
+}
+
+/// Split sequences (by length) into passes of at most `budget` tokens, in order; a sequence
+/// longer than the budget goes alone.
+pub fn passes(lens: &[usize], budget: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let (mut start, mut sum) = (0, 0);
+    for (i, &n) in lens.iter().enumerate() {
+        if i > start && sum + n > budget {
+            out.push(start..i);
+            (start, sum) = (i, 0);
+        }
+        sum += n;
+    }
+    if start < lens.len() {
+        out.push(start..lens.len());
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_normalises_and_truncates() {
+        let v = finish(vec![3.0, 4.0, 12.0], None);
+        let n: f32 = v.iter().map(|x| x * x).sum();
+        assert!((n - 1.0).abs() < 1e-6);
+        let t = finish(vec![3.0, 4.0, 12.0], Some(2));
+        assert_eq!(t.len(), 2);
+        assert!((t[0] - 0.6).abs() < 1e-6 && (t[1] - 0.8).abs() < 1e-6);
+        assert_eq!(finish(vec![0.0; 3], None), vec![0.0; 3]);
+    }
+
+    #[test]
+    fn dims_bounds() {
+        assert!(check_dims(None, 8).is_ok());
+        assert!(check_dims(Some(8), 8).is_ok());
+        assert!(check_dims(Some(0), 8).is_err());
+        assert!(check_dims(Some(9), 8).is_err());
+    }
+
+    #[test]
+    fn passes_split_by_budget() {
+        assert_eq!(passes(&[3, 3, 3], 6), vec![0..2, 2..3]);
+        assert_eq!(passes(&[10, 1, 1], 6), vec![0..1, 1..3]);
+        assert_eq!(passes(&[1], 6), vec![0..1]);
+        assert!(passes(&[], 6).is_empty());
+    }
+}
