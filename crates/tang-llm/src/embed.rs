@@ -8,8 +8,10 @@
 
 use anyhow::Result;
 
-/// Most tokens in one forward pass; larger batches go in several.
-pub const PASS_TOKENS: usize = 16384;
+/// Most KV positions one forward pass reserves: each input takes whole blocks
+/// ([`crate::blocks::BLOCK`]), so 256 short inputs would hold 256 blocks. Throughput is flat
+/// past a few thousand tokens a pass, so this stays small (~0.9 GB of KV for Qwen3-0.6B).
+pub const PASS_TOKENS: usize = 8192;
 
 /// Truncate to `dims` (Matryoshka) if given, then L2-normalise.
 pub fn finish(mut v: Vec<f32>, dims: Option<usize>) -> Vec<f32> {
@@ -34,12 +36,12 @@ pub fn check_dims(dims: Option<usize>, hidden: usize) -> Result<()> {
     Ok(())
 }
 
-/// Split sequences (by length) into passes of at most `budget` tokens, in order; a sequence
-/// longer than the budget goes alone.
-pub fn passes(lens: &[usize], budget: usize) -> Vec<std::ops::Range<usize>> {
+/// Split sequences (by length) into passes reserving at most `budget` positions, counting
+/// each sequence in whole `block`s, in order; a sequence longer than the budget goes alone.
+pub fn passes(lens: &[usize], budget: usize, block: usize) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let (mut start, mut sum) = (0, 0);
-    for (i, &n) in lens.iter().enumerate() {
+    for (i, n) in lens.iter().map(|n| n.div_ceil(block) * block).enumerate() {
         if i > start && sum + n > budget {
             out.push(start..i);
             (start, sum) = (i, 0);
@@ -77,9 +79,11 @@ mod tests {
 
     #[test]
     fn passes_split_by_budget() {
-        assert_eq!(passes(&[3, 3, 3], 6), vec![0..2, 2..3]);
-        assert_eq!(passes(&[10, 1, 1], 6), vec![0..1, 1..3]);
-        assert_eq!(passes(&[1], 6), vec![0..1]);
-        assert!(passes(&[], 6).is_empty());
+        assert_eq!(passes(&[3, 3, 3], 6, 1), vec![0..2, 2..3]);
+        assert_eq!(passes(&[10, 1, 1], 6, 1), vec![0..1, 1..3]);
+        assert_eq!(passes(&[1], 6, 1), vec![0..1]);
+        assert!(passes(&[], 6, 1).is_empty());
+        // Short inputs still take a whole block each.
+        assert_eq!(passes(&[1; 5], 8, 4), vec![0..2, 2..4, 4..5]);
     }
 }

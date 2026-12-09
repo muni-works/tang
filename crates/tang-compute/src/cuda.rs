@@ -4785,6 +4785,35 @@ impl ComputeDevice for CudaComputeDevice {
         )
     }
 
+    fn attention_paged_segs(
+        &self,
+        qkv: &CudaBuffer,
+        q_norm: Option<&CudaBuffer>,
+        k_norm: Option<&CudaBuffer>,
+        cos: &CudaBuffer,
+        sin: &CudaBuffer,
+        k_pool: &mut CudaBuffer,
+        v_pool: &mut CudaBuffer,
+        segs: &[(crate::Pages<CudaBuffer>, usize, usize)],
+        shape: (usize, usize, usize),
+        eps: f32,
+        query_scale: f32,
+    ) -> Option<CudaBuffer> {
+        self.attention_segs_llm(
+            qkv,
+            q_norm,
+            k_norm,
+            cos,
+            sin,
+            k_pool,
+            v_pool,
+            segs,
+            shape,
+            eps,
+            query_scale,
+        )
+    }
+
     fn attention_paged_rows(
         &self,
         qkv: &CudaBuffer,
@@ -5422,6 +5451,137 @@ mod tests {
     use super::*;
     use crate::cpu::CpuDevice;
     use crate::ComputeDevice;
+
+    /// `attention_paged_segs` (one prep and one attention launch for every sequence) matches
+    /// `attention_prep_paged` + causal `kv_attention_paged` per sequence: mixed lengths, some
+    /// spanning blocks, scattered block ids, f32 and bf16 caches.
+    #[test]
+    fn attention_paged_segs_matches_per_sequence() {
+        let dev = CudaComputeDevice::new().expect("no CUDA GPU");
+        let (nh, nkv, hd, block) = (4usize, 2usize, 64usize, 32usize);
+        let (qd, kvd) = (nh * hd, nkv * hd);
+        let lens = [1usize, 31, 33, 71];
+        let rows: usize = lens.iter().sum();
+        let mut seed = 7u32;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+                })
+                .collect()
+        };
+        let qkv = dev.upload(&rnd(rows * (qd + 2 * kvd)));
+        let qn = dev.upload(&rnd(hd).iter().map(|x| 1.0 + x).collect::<Vec<_>>());
+        let kn = dev.upload(&rnd(hd).iter().map(|x| 1.0 + x).collect::<Vec<_>>());
+        let half = hd / 2;
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..128 * half)
+            .map(|i| {
+                let a = (i / half) as f32 * 0.01 * (1 + i % half) as f32;
+                (a.cos(), a.sin())
+            })
+            .unzip();
+        let (cos, sin) = (dev.upload(&cos), dev.upload(&sin));
+        // Blocks handed out back to front, so tables aren't the identity.
+        let n_blocks: usize = lens.iter().map(|n| n.div_ceil(block)).sum();
+        let mut next = n_blocks as u32;
+        let ids: Vec<Vec<u32>> = lens
+            .iter()
+            .map(|n| {
+                (0..n.div_ceil(block))
+                    .map(|_| {
+                        next -= 1;
+                        next
+                    })
+                    .collect()
+            })
+            .collect();
+        let tables: Vec<CudaBuffer> = ids.iter().map(|i| dev.upload_u32(i)).collect();
+        let pages: Vec<crate::Pages<CudaBuffer>> = ids
+            .iter()
+            .zip(&tables)
+            .map(|(ids, table)| crate::Pages { ids, table, block })
+            .collect();
+        let starts: Vec<usize> = lens
+            .iter()
+            .scan(0, |a, n| {
+                let r = *a;
+                *a += n;
+                Some(r)
+            })
+            .collect();
+        let shape = (nh, nkv, hd);
+        let (eps, scale) = (1e-6f32, 0.7f32);
+        for bf16 in [false, true] {
+            let pool = || {
+                let n = n_blocks * block * kvd;
+                if bf16 {
+                    dev.upload_bf16(&vec![0u16; n])
+                } else {
+                    dev.upload(&vec![0.0; n])
+                }
+            };
+            let (mut k1, mut v1, mut k2, mut v2) = (pool(), pool(), pool(), pool());
+            let mut want = vec![0.0f32; rows * qd];
+            for (i, p) in pages.iter().enumerate() {
+                let (r, n) = (starts[i], lens[i]);
+                let part = dev.slice_buffer(&qkv, r * (qd + 2 * kvd), n * (qd + 2 * kvd));
+                let mut q = dev.attention_prep_paged(
+                    &part,
+                    Some(&qn),
+                    Some(&kn),
+                    &cos,
+                    &sin,
+                    &mut k1,
+                    &mut v1,
+                    p,
+                    n,
+                    shape,
+                    0,
+                    eps,
+                );
+                dev.scale_buffer(&mut q, scale);
+                let o = dev.kv_attention_paged(&q, &k1, &v1, p, 0, n, shape, 0, true);
+                want[r * qd..(r + n) * qd].copy_from_slice(&dev.download(&o));
+            }
+            let segs: Vec<_> = pages
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    (
+                        crate::Pages {
+                            ids: p.ids,
+                            table: p.table,
+                            block,
+                        },
+                        starts[i],
+                        lens[i],
+                    )
+                })
+                .collect();
+            let got = dev
+                .attention_paged_segs(
+                    &qkv,
+                    Some(&qn),
+                    Some(&kn),
+                    &cos,
+                    &sin,
+                    &mut k2,
+                    &mut v2,
+                    &segs,
+                    shape,
+                    eps,
+                    scale,
+                )
+                .expect("segs path");
+            approx_eq(
+                &dev.download(&got),
+                &want,
+                1e-4,
+                &format!("segs bf16={bf16}"),
+            );
+        }
+    }
 
     fn approx_eq(a: &[f32], b: &[f32], tol: f32, label: &str) {
         assert_eq!(

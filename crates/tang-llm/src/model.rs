@@ -1351,6 +1351,48 @@ impl<D: ComputeDevice> Model<D> {
                 Some(dev.alloc_uninit_f32(s * qd))
             };
             let mut single = None;
+            // Packed embedding batches: every sequence's prep and attention in one call
+            // (each from position 0 of a fresh cache), when the device has it.
+            let segs_att = (pack
+                && causal
+                && skip == 0
+                && seqs.len() > 1
+                && w.window == 0
+                && w.sinks.is_none()
+                && own_rope.iter().all(Option::is_none)
+                && seqs.iter().all(|q| q.2 == 0)
+                && self.kvcomp.lock().unwrap().is_none())
+            .then(|| {
+                let segs: Vec<_> = seqs
+                    .iter()
+                    .map(|(ids, table, _, n, row)| {
+                        let pages = tang_compute::Pages {
+                            ids,
+                            table,
+                            block: BLOCK,
+                        };
+                        (pages, *row, *n)
+                    })
+                    .collect();
+                dev.attention_paged_segs(
+                    &qkv,
+                    w.q_norm.as_ref(),
+                    w.k_norm.as_ref(),
+                    cos,
+                    sin,
+                    kp,
+                    vp,
+                    &segs,
+                    (nh, nkv, hd),
+                    eps,
+                    query_scale,
+                )
+            })
+            .flatten();
+            let done = segs_att.is_some();
+            if done {
+                att = segs_att;
+            }
             if let Some((tables, offsets, positions, pos)) = fuse {
                 let w3 = qd + 2 * kvd;
                 let lead;
@@ -1398,7 +1440,11 @@ impl<D: ComputeDevice> Model<D> {
                     None => single = Some(o),
                 }
             }
-            for (si, (ids, table, pos, n, row)) in seqs.iter().enumerate().skip(skip) {
+            for (si, (ids, table, pos, n, row)) in
+                seqs.iter()
+                    .enumerate()
+                    .skip(if done { seqs.len() } else { skip })
+            {
                 let (cos, sin) = own_rope[si].unwrap_or((cos, sin));
                 let pages = tang_compute::Pages {
                     ids,
