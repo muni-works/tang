@@ -407,6 +407,10 @@ impl CudaComputeDevice {
             return Some(self.finish(out));
         }
 
+        if m > SMALL_GEMM_ROWS && w.is_bf16() && bf16_gemm() {
+            self.gemm_bf16_tc(x, w, &mut out, m, k, n);
+            return Some(self.finish(out));
+        }
         let chunk = (DEQUANT_CHUNK / k).clamp(1, n);
         let mut scratch = self.pool_alloc_uninit_f32(chunk * k);
         let mut row0 = 0;
@@ -439,6 +443,51 @@ impl CudaComputeDevice {
             row0 += rows;
         }
         Some(self.finish(out))
+    }
+
+    /// `out = x · wᵀ` on bf16 tensor cores (`cublasGemmEx`, f32 accumulate and output): `x`
+    /// rounded to bf16, `w` read as stored. For embedding passes (`TANG_BF16_GEMM=1`).
+    fn gemm_bf16_tc(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        out: &mut CudaBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cudaDataType_t};
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let xb = self.convert_f32_to_bf16(x);
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        let (w_ptr, _rw) = w.bf16_data().device_ptr(&self.stream);
+        let (x_ptr, _rx) = xb.bf16_data().device_ptr(&self.stream);
+        let (o_ptr, _ro) = out.f32_data_mut().device_ptr_mut(&self.stream);
+        // Column-major: out^T (n x m) = W^T-view (k x n)^T · x^T (k x m).
+        unsafe {
+            cudarc::cublas::result::gemm_ex(
+                *self.cublas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&alpha) as *const f32 as *const _,
+                w_ptr as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                x_ptr as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                (&beta) as *const f32 as *const _,
+                o_ptr as *mut _,
+                cudaDataType_t::CUDA_R_32F,
+                n as i32,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+            .expect("cuBLAS bf16 gemm_ex failed");
+        }
     }
 
     /// Whether `gemm_tc_q4` can take `w`: 4-bit with groups of a multiple of 32, on sm_80+
@@ -2411,4 +2460,12 @@ mod tests {
     fn metal_elementwise_and_norms_vs_cpu() {
         elementwise_and_norms_vs_cpu(&crate::MetalDevice::new().expect("no Metal device"));
     }
+}
+
+/// `TANG_BF16_GEMM=1`: prefill-sized bf16 linears on bf16 tensor cores (activations rounded to
+/// bf16) instead of widening the weights for an f32 sgemm. Off by default; the embedding
+/// server turns it on.
+fn bf16_gemm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TANG_BF16_GEMM").is_ok_and(|v| v == "1"))
 }
