@@ -554,13 +554,16 @@ mod imp {
             if end == End::Ok {
                 inst.emb_passages.add(st.inputs as u64, &[]);
                 inst.emb_tokens.add(st.tokens as u64, &[]);
+                // The passes' own rate: a shared pass's tokens are every request's in it.
+                let pass_tokens: usize = st.passes.iter().map(|p| p.tokens).sum();
                 if fwd > 0.0 {
-                    inst.emb_tok_s.record(st.tokens as f64 / fwd, &[]);
+                    inst.emb_tok_s.record(pass_tokens as f64 / fwd, &[]);
                 }
             }
             let mut pool = crate::blocks::Counters::default();
             let mut padded = 0;
-            for p in &st.passes {
+            // A pass shared by several requests is metered by one of them.
+            for p in st.passes.iter().filter(|p| p.metered) {
                 inst.emb_pass_secs.record(
                     p.end
                         .duration_since(p.start)
@@ -600,6 +603,7 @@ mod imp {
             root.set_attribute(KeyValue::new("inputs", st.inputs as i64));
             root.set_attribute(KeyValue::new("tokens", st.tokens as i64));
             root.set_attribute(KeyValue::new("passes", st.passes.len() as i64));
+            root.set_attribute(KeyValue::new("merged.requests", st.merged as i64));
             root.set_attribute(KeyValue::new("forward_ms", fwd * 1e3));
             if end == End::Error {
                 root.set_status(Status::error(error.unwrap_or("error").to_string()));
@@ -636,6 +640,23 @@ mod imp {
                     ],
                 );
             }
+            // In a merged turn, the time after its tokenizing until its first pass: the later
+            // requests' tokenizing, then earlier requests' passes.
+            if let (Some((_, tok_end)), Some(first)) = (st.tokenize, st.passes.first()) {
+                if let Ok(w) = first.start.duration_since(tok_end) {
+                    if st.merged > 1 && w > Duration::from_micros(100) {
+                        child(
+                            "wait.merged",
+                            tok_end,
+                            first.start,
+                            vec![
+                                KeyValue::new("merged.requests", st.merged as i64),
+                                KeyValue::new("wait_ms", w.as_secs_f64() * 1e3),
+                            ],
+                        );
+                    }
+                }
+            }
             for (i, p) in st.passes.iter().enumerate() {
                 child(
                     "forward",
@@ -644,6 +665,8 @@ mod imp {
                     vec![
                         KeyValue::new("pass", i as i64),
                         KeyValue::new("sequences", p.seqs as i64),
+                        KeyValue::new("shared.requests", p.requests as i64),
+                        KeyValue::new("own.sequences", p.own as i64),
                         KeyValue::new("tokens", p.tokens as i64),
                         KeyValue::new("padded_tokens", p.padded as i64),
                         KeyValue::new("kv.allocs", p.pool.allocs as i64),

@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tang_compute::ComputeDevice;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -75,10 +75,26 @@ enum Job {
     Embed {
         inputs: Vec<String>,
         dims: Option<usize>,
-        reply: oneshot::Sender<Result<(Vec<Vec<f32>>, usize, String), String>>,
+        reply: EmbedReply,
         /// Its OpenTelemetry trace (empty unless the `otel` feature exports).
         trace: Trace,
     },
+}
+
+/// Where an embeddings job's vectors, token count and model name go.
+type EmbedReply = oneshot::Sender<Result<(Vec<Vec<f32>>, usize, String), String>>;
+
+/// How long the worker waits for more embeddings requests to merge with the ones queued
+/// (`TANG_EMBED_GATHER_MS`, default 0: only what's already waiting).
+fn embed_gather() -> Duration {
+    static G: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let ms = std::env::var("TANG_EMBED_GATHER_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        Duration::from_secs_f64(ms.max(0.0) / 1e3)
+    })
 }
 
 /// A request's first run, when it gave way part way through its prefill.
@@ -198,6 +214,19 @@ pub trait Backend {
         _stats: &mut crate::embed::Stats,
     ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
         anyhow::bail!("this backend doesn't serve embeddings")
+    }
+    /// Several embeddings requests in one go, `done(i, ..)` called for each as it finishes.
+    /// By default one [`embed`](Self::embed) each; [`Engine`] packs them into shared passes.
+    fn embed_batch(
+        &mut self,
+        reqs: &[(&[String], Option<usize>)],
+        done: &mut dyn FnMut(usize, anyhow::Result<(Vec<Vec<f32>>, usize)>, crate::embed::Stats),
+    ) {
+        for (i, (inputs, dims)) in reqs.iter().enumerate() {
+            let mut st = crate::embed::Stats::default();
+            let r = self.embed(inputs, *dims, &mut st);
+            done(i, r, st);
+        }
     }
     fn vision(&self) -> bool {
         false
@@ -371,6 +400,13 @@ impl<D: ComputeDevice + 'static> Backend for Engine<D> {
         stats: &mut crate::embed::Stats,
     ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
         Engine::embed(self, inputs, dims, stats)
+    }
+    fn embed_batch(
+        &mut self,
+        reqs: &[(&[String], Option<usize>)],
+        done: &mut dyn FnMut(usize, anyhow::Result<(Vec<Vec<f32>>, usize)>, crate::embed::Stats),
+    ) {
+        Engine::embed_batch(self, reqs, done)
     }
     fn vision(&self) -> bool {
         self.model.sees_images()
@@ -802,27 +838,90 @@ where
                     inputs,
                     dims,
                     reply,
-                    mut trace,
-                } => {
-                    if reply.is_closed() {
-                        trace.finish_embed(&Default::default(), End::Cancelled, None);
-                        return;
-                    }
-                    trace.dequeued(|| self.node.queue.len());
-                    let mut stats = crate::embed::Stats::default();
-                    let result = match &mut self.engine {
-                        None => Err("no model loaded".to_string()),
-                        Some((name, e)) => e
-                            .embed(&inputs, dims, &mut stats)
-                            .map(|(v, n)| (v, n, name.clone()))
-                            .map_err(|e| format!("{e:#}")),
-                    };
-                    match &result {
-                        Ok(_) => trace.finish_embed(&stats, End::Ok, None),
-                        Err(e) => trace.finish_embed(&stats, End::Error, Some(e)),
-                    }
-                    let _ = reply.send(result);
+                    trace,
+                } => self.embed(inputs, dims, reply, trace),
+            }
+        }
+    }
+
+    /// Run an embeddings job together with the embeddings jobs queued right behind it (the
+    /// run at the front of the queue, so nothing is reordered and a chat job waits no longer
+    /// than it would have), packed into shared passes.
+    fn embed(&mut self, inputs: Vec<String>, dims: Option<usize>, reply: EmbedReply, trace: Trace) {
+        // The merged requests: (inputs, dims), and each one's reply and trace until answered.
+        let mut jobs: Vec<(Vec<String>, Option<usize>)> = Vec::new();
+        let mut replies: Vec<Option<(EmbedReply, Trace)>> = Vec::new();
+        let queue = &self.node.queue;
+        let mut take = |inputs: Vec<String>, dims, reply: EmbedReply, mut trace: Trace| {
+            if reply.is_closed() {
+                trace.finish_embed(&Default::default(), End::Cancelled, None);
+                return 0;
+            }
+            trace.dequeued(|| queue.len());
+            let n = inputs.len();
+            jobs.push((inputs, dims));
+            replies.push(Some((reply, trace)));
+            n
+        };
+        let mut n = take(inputs, dims, reply, trace);
+        let until = Instant::now() + embed_gather();
+        while n < crate::embed::MERGE_INPUTS {
+            let next = queue.pop_next_if(|_, j| {
+                matches!(j, Job::Embed { inputs, .. } if n + inputs.len() <= crate::embed::MERGE_INPUTS)
+            });
+            match next {
+                Some((
+                    _,
+                    Job::Embed {
+                        inputs,
+                        dims,
+                        reply,
+                        trace,
+                    },
+                )) => {
+                    n += take(inputs, dims, reply, trace);
                 }
+                Some(_) => unreachable!("pop_next_if took a non-embed job"),
+                None if !queue.is_empty() || Instant::now() >= until => break,
+                None => std::thread::sleep(Duration::from_micros(100)),
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let reqs: Vec<(&[String], Option<usize>)> =
+            jobs.iter().map(|j| (j.0.as_slice(), j.1)).collect();
+        let mut done = |i: usize,
+                        r: anyhow::Result<(Vec<Vec<f32>>, usize)>,
+                        st: crate::embed::Stats,
+                        name: &str| {
+            let Some((reply, trace)) = replies[i].take() else {
+                return;
+            };
+            let r = r
+                .map(|(v, n)| (v, n, name.to_string()))
+                .map_err(|e| format!("{e:#}"));
+            match &r {
+                Ok(_) if reply.is_closed() => trace.finish_embed(&st, End::Cancelled, None),
+                Ok(_) => trace.finish_embed(&st, End::Ok, None),
+                Err(e) => trace.finish_embed(&st, End::Error, Some(e)),
+            }
+            let _ = reply.send(r);
+        };
+        match &mut self.engine {
+            None => {
+                for i in 0..reqs.len() {
+                    done(
+                        i,
+                        Err(anyhow::anyhow!("no model loaded")),
+                        Default::default(),
+                        "",
+                    );
+                }
+            }
+            Some((name, e)) => {
+                let name = name.clone();
+                e.embed_batch(&reqs, &mut |i, r, st| done(i, r, st, &name));
             }
         }
     }
@@ -2326,6 +2425,9 @@ mod tests {
                             allocs: 2,
                             ..Default::default()
                         },
+                        requests: 1,
+                        own: 2,
+                        metered: true,
                     });
                 }
                 st.inputs = inputs.len();
@@ -2507,6 +2609,8 @@ mod tests {
         assert_eq!(attr(fw[0], "tokens"), Some(V::I64(200)));
         assert_eq!(attr(fw[0], "padded_tokens"), Some(V::I64(312)));
         assert_eq!(attr(fw[0], "kv.allocs"), Some(V::I64(2)));
+        assert_eq!(attr(fw[0], "shared.requests"), Some(V::I64(1)));
+        assert_eq!(attr(fw[0], "own.sequences"), Some(V::I64(2)));
 
         mp.force_flush().unwrap();
         let names = metrics.0.lock().unwrap().clone();
@@ -2596,6 +2700,185 @@ mod tests {
         let n = steps.load(Ordering::SeqCst);
         assert!(n < 2_000, "ran {n} steps after the client left");
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+    }
+}
+
+/// Concurrent embeddings jobs merge into one worker turn: only the run at the front of the
+/// queue, each answered (or failed, or cancelled) on its own.
+#[cfg(test)]
+mod embed_merge {
+    use super::{Backend, Job, Request};
+    use crate::chat::Piece;
+    use crate::engine::{Finish, Usage};
+    use crate::queue::{Priority, Ticket};
+    use crate::telemetry::Trace;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    /// Each input's vector is `[its length]`; "bad" fails its request. Records each call's
+    /// request sizes.
+    /// Receivers it drops as its call starts: clients that leave mid-turn.
+    struct Echo(Arc<Mutex<Vec<Vec<usize>>>>, Arc<Mutex<Vec<Rx>>>);
+    impl Backend for Echo {
+        fn context_window(&self) -> usize {
+            1024
+        }
+        fn complete(
+            &mut self,
+            _: &Request,
+            _: &mut dyn FnMut(Piece) -> bool,
+        ) -> anyhow::Result<(Finish, Usage)> {
+            unreachable!()
+        }
+        fn embed_batch(
+            &mut self,
+            reqs: &[(&[String], Option<usize>)],
+            done: &mut dyn FnMut(
+                usize,
+                anyhow::Result<(Vec<Vec<f32>>, usize)>,
+                crate::embed::Stats,
+            ),
+        ) {
+            self.1.lock().unwrap().clear();
+            self.0
+                .lock()
+                .unwrap()
+                .push(reqs.iter().map(|r| r.0.len()).collect());
+            for (i, (inputs, _)) in reqs.iter().enumerate() {
+                let r = if inputs.iter().any(|t| t == "bad") {
+                    Err(anyhow::anyhow!("bad input"))
+                } else {
+                    Ok((
+                        inputs.iter().map(|t| vec![t.len() as f32]).collect(),
+                        inputs.len(),
+                    ))
+                };
+                done(i, r, Default::default());
+            }
+        }
+    }
+
+    type W = super::Worker<Echo, fn(&str) -> anyhow::Result<Echo>>;
+    type Rx = oneshot::Receiver<Result<(Vec<Vec<f32>>, usize, String), String>>;
+
+    fn worker() -> (W, Arc<Mutex<Vec<Vec<usize>>>>, Arc<Mutex<Vec<Rx>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let leave = Arc::new(Mutex::new(Vec::new()));
+        let node = Arc::new(super::Node {
+            pull: Default::default(),
+            id: "test".into(),
+            queue: crate::queue::Queue::new(),
+            state: Mutex::new(super::NodeState::default()),
+            hardware: Arc::new(crate::node::Hardware::default),
+            dtype: crate::model::Dtype::F32,
+            resources: Default::default(),
+            image: None,
+            identity: Arc::new(crate::auth::Identity::load_or_create(None).unwrap()),
+            name: "test".into(),
+        });
+        let w = super::Worker {
+            node,
+            engine: Some(("m".into(), Echo(calls.clone(), leave.clone()))),
+            load: (|_: &str| unreachable!()) as fn(&str) -> anyhow::Result<Echo>,
+            batch: Vec::new(),
+        };
+        (w, calls, leave)
+    }
+
+    fn embed(w: &W, inputs: &[&str]) -> Rx {
+        let (tx, rx) = oneshot::channel();
+        w.node.queue.push(
+            Priority::Interactive,
+            None,
+            Job::Embed {
+                inputs: inputs.iter().map(|s| s.to_string()).collect(),
+                dims: None,
+                reply: tx,
+                trace: Trace::none(),
+            },
+        );
+        rx
+    }
+
+    fn chat(w: &W) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        w.node.queue.push(
+            Priority::Interactive,
+            Some(8),
+            Job::Complete {
+                req: Box::new(super::parse(&serde_json::json!({"messages": []})).unwrap()),
+                prompt: None,
+                tx,
+                model: "m".into(),
+                before: None,
+                request_id: None,
+                trace: Trace::none(),
+            },
+        );
+    }
+
+    fn turn(w: &mut W) -> Ticket {
+        let (t, j) = w.node.queue.try_pop().unwrap();
+        w.dispatch(t.clone(), j);
+        t
+    }
+
+    #[test]
+    fn queued_requests_share_a_turn_each_with_its_own_answer() {
+        let (mut w, calls, _) = worker();
+        let mut a = embed(&w, &["x", "yy"]);
+        let mut bad = embed(&w, &["zzz", "bad"]);
+        let gone = embed(&w, &["cancelled"]);
+        drop(gone);
+        let mut c = embed(&w, &["wwww"]);
+        turn(&mut w);
+        // One call, the cancelled request left out.
+        assert_eq!(*calls.lock().unwrap(), vec![vec![2, 2, 1]]);
+        let (v, n, m) = a.try_recv().unwrap().unwrap();
+        assert_eq!((v, n, m.as_str()), (vec![vec![1.0], vec![2.0]], 2, "m"));
+        assert_eq!(bad.try_recv().unwrap().unwrap_err(), "bad input");
+        assert_eq!(c.try_recv().unwrap().unwrap().0, vec![vec![4.0]]);
+        assert!(w.node.queue.is_empty());
+    }
+
+    #[test]
+    fn a_client_leaving_mid_turn_leaves_the_others_answered() {
+        let (mut w, calls, leave) = worker();
+        let mut a = embed(&w, &["x"]);
+        leave.lock().unwrap().push(embed(&w, &["yy"]));
+        let mut c = embed(&w, &["zzz"]);
+        turn(&mut w);
+        assert_eq!(*calls.lock().unwrap(), vec![vec![1, 1, 1]]);
+        assert_eq!(a.try_recv().unwrap().unwrap().0, vec![vec![1.0]]);
+        assert_eq!(c.try_recv().unwrap().unwrap().0, vec![vec![3.0]]);
+    }
+
+    #[test]
+    fn a_chat_job_is_not_passed_by_embeds_behind_it() {
+        let (mut w, calls, _) = worker();
+        let mut first = embed(&w, &["a"]);
+        chat(&w);
+        let mut later: Vec<Rx> = (0..100).map(|_| embed(&w, &["b"])).collect();
+        turn(&mut w);
+        // Only the embed ahead of the chat job ran; the chat job is next.
+        assert_eq!(*calls.lock().unwrap(), vec![vec![1]]);
+        assert!(first.try_recv().unwrap().is_ok());
+        let (_, next) = w.node.queue.try_pop().unwrap();
+        assert!(matches!(next, Job::Complete { .. }));
+        // Then the hundred behind it go in one turn.
+        turn(&mut w);
+        assert_eq!(calls.lock().unwrap()[1].len(), 100);
+        assert!(later.iter_mut().all(|r| r.try_recv().unwrap().is_ok()));
+    }
+
+    #[test]
+    fn a_turn_stops_at_the_merge_cap() {
+        let (mut w, calls, _) = worker();
+        let big = vec!["t"; crate::embed::MERGE_INPUTS / 2 + 1];
+        let _rx: Vec<Rx> = (0..3).map(|_| embed(&w, &big)).collect();
+        turn(&mut w);
+        assert_eq!(calls.lock().unwrap()[0].len(), 1);
+        assert_eq!(w.node.queue.len(), 2);
     }
 }
 
