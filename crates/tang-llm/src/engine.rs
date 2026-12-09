@@ -1134,7 +1134,7 @@ impl<D: ComputeDevice> Engine<D> {
         let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
         let budget = crate::embed::PASS_TOKENS.min(self.model.max_ctx());
         let mut out = Vec::with_capacity(inputs.len());
-        for r in crate::embed::passes(&lens, budget) {
+        for r in crate::embed::passes(&lens, budget, crate::blocks::BLOCK) {
             let seqs: Vec<&[u32]> = ids[r].iter().map(Vec::as_slice).collect();
             for v in self.model.embed_last(&seqs)? {
                 out.push(crate::embed::finish(v, dims));
