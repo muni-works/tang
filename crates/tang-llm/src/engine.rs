@@ -1120,8 +1120,15 @@ impl<D: ComputeDevice> Engine<D> {
     /// Embed `inputs` (see [`crate::embed`]): their unit vectors, `dims` long if given, and
     /// the tokens they took. Inputs are tokenized with the tokenizer's special tokens, which
     /// for Qwen3-Embedding appends the `<|endoftext|>` that is pooled.
-    pub fn embed(&self, inputs: &[String], dims: Option<usize>) -> Result<(Vec<Vec<f32>>, usize)> {
+    pub fn embed(
+        &self,
+        inputs: &[String],
+        dims: Option<usize>,
+        stats: &mut crate::embed::Stats,
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        use std::time::{Instant, SystemTime};
         crate::embed::check_dims(dims, self.model.cfg.hidden_size)?;
+        let t0 = SystemTime::now();
         let ids: Vec<Vec<u32>> = inputs
             .iter()
             .map(|t| {
@@ -1131,16 +1138,29 @@ impl<D: ComputeDevice> Engine<D> {
                     .map_err(|e| anyhow!("tokenizer: {e}"))
             })
             .collect::<Result<_>>()?;
+        stats.tokenize = Some((t0, SystemTime::now()));
         let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
+        stats.inputs = inputs.len();
+        stats.tokens = lens.iter().sum();
         let budget = crate::embed::PASS_TOKENS.min(self.model.max_ctx());
         let mut out = Vec::with_capacity(inputs.len());
         for r in crate::embed::passes(&lens, budget, crate::blocks::BLOCK) {
-            let seqs: Vec<&[u32]> = ids[r].iter().map(Vec::as_slice).collect();
-            for v in self.model.embed_last(&seqs)? {
-                out.push(crate::embed::finish(v, dims));
-            }
+            let seqs: Vec<&[u32]> = ids[r.clone()].iter().map(Vec::as_slice).collect();
+            let (start, pool) = (SystemTime::now(), self.model.pool_counters());
+            let vecs = self.model.embed_last(&seqs)?;
+            stats.passes.push(crate::embed::Pass {
+                start,
+                end: SystemTime::now(),
+                seqs: seqs.len(),
+                tokens: lens[r.clone()].iter().sum(),
+                padded: crate::embed::padding(&lens[r], crate::blocks::BLOCK),
+                pool: self.model.pool_counters() - pool,
+            });
+            let f = Instant::now();
+            out.extend(vecs.into_iter().map(|v| crate::embed::finish(v, dims)));
+            stats.finish_secs += f.elapsed().as_secs_f64();
         }
-        Ok((out, lens.iter().sum()))
+        Ok((out, stats.tokens))
     }
 
     /// Tokens `text` takes as plain text (as a message's content would).

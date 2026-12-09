@@ -550,6 +550,11 @@ impl<D: ComputeDevice> Model<D> {
         self.row_elems() * if self.kv_bf16() { 2 } else { 4 }
     }
 
+    /// The KV pool's lifetime counts (allocations, evictions, growth), for telemetry.
+    pub fn pool_counters(&self) -> crate::blocks::Counters {
+        blocks::lock(&self.pool).counters()
+    }
+
     pub fn new_cache(&self) -> Cache<D::Buffer> {
         Cache::new(self.pool.clone())
     }

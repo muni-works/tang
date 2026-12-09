@@ -7,6 +7,38 @@
 //! `Instruct: {task}\nQuery:{query}`; documents go in bare. The client adds it.
 
 use anyhow::Result;
+use std::time::SystemTime;
+
+/// One packed forward pass of an embeddings request, for its trace: wall time (the pass ends
+/// with the pooled rows' download, so it covers the GPU work), sequences, tokens, the KV
+/// positions reserved for them (whole blocks a sequence), and the KV pool's work meanwhile.
+#[derive(Debug, Clone, Copy)]
+pub struct Pass {
+    pub start: SystemTime,
+    pub end: SystemTime,
+    pub seqs: usize,
+    pub tokens: usize,
+    /// Reserved positions past `tokens`: `sum(ceil(len / BLOCK) * BLOCK) - tokens`.
+    pub padded: usize,
+    pub pool: crate::blocks::Counters,
+}
+
+/// Where an embeddings request's time went on the worker (see [`crate::telemetry`]): timestamps
+/// only, a few per pass; nothing per token.
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub tokenize: Option<(SystemTime, SystemTime)>,
+    pub passes: Vec<Pass>,
+    /// Truncation and L2 normalisation of every vector, summed (on the CPU, after each pass).
+    pub finish_secs: f64,
+    pub inputs: usize,
+    pub tokens: usize,
+}
+
+/// Positions `len` takes in whole blocks of `block`, past `len`.
+pub fn padding(lens: &[usize], block: usize) -> usize {
+    lens.iter().map(|n| n.div_ceil(block) * block - n).sum()
+}
 
 /// Most KV positions one forward pass reserves: each input takes whole blocks
 /// ([`crate::blocks::BLOCK`]), so 256 short inputs would hold 256 blocks. Throughput is flat
@@ -75,6 +107,12 @@ mod tests {
         assert!(check_dims(Some(8), 8).is_ok());
         assert!(check_dims(Some(0), 8).is_err());
         assert!(check_dims(Some(9), 8).is_err());
+    }
+
+    #[test]
+    fn padding_rounds_to_blocks() {
+        assert_eq!(padding(&[1, 16, 17], 16), 15 + 0 + 15);
+        assert_eq!(padding(&[], 16), 0);
     }
 
     #[test]
