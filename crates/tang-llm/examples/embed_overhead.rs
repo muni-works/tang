@@ -1,7 +1,8 @@
 //! What the embeddings telemetry costs per request, on a tiny random Qwen3 on the CPU (so
 //! per-request overhead is as large a share as it gets). Run it with and without
 //! `--features otel` (export off: nothing calls `telemetry::init`) and compare.
-//! `embed_overhead [requests]`.
+//! `embed_overhead [requests] [keep_dir]` (`keep_dir`: write the tiny model there and keep it,
+//! e.g. to `tang-llm serve` it).
 use std::time::Instant;
 use tang_compute::CpuDevice;
 use tang_llm::engine::Engine;
@@ -13,7 +14,10 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(2000);
-    let dir = std::env::temp_dir().join(format!("tang-embed-overhead-{}", std::process::id()));
+    let keep = std::env::args().nth(2).map(std::path::PathBuf::from);
+    let dir = keep.clone().unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("tang-embed-overhead-{}", std::process::id()))
+    });
     tang_llm::ext::parity::tiny_checkpoint(&dir).unwrap();
     // A word-level tokenizer over the tiny vocab (256 ids).
     let vocab: serde_json::Map<String, serde_json::Value> = (0..256)
@@ -66,5 +70,7 @@ fn main() {
         per * 1e6,
         t.elapsed().as_secs_f64() / hooks as f64 * 1e9
     );
-    let _ = std::fs::remove_dir_all(&dir);
+    if keep.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
