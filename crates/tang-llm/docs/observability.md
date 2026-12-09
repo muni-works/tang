@@ -65,6 +65,35 @@ chat.completions  (server; request.id, gen_ai.request.model, outcome)
 Spans are built when the request concludes, from timestamps it carried; there's no span per
 decode step.
 
+### Embeddings
+
+`POST /v1/embeddings` continues an incoming `traceparent` too. Each request is one server span:
+
+```
+embeddings  (server; gen_ai.request.model, outcome, inputs, tokens, passes, forward_ms)
+├─ queued    priority, queue.wait_ms        arrival → the worker picks it up
+├─ tokenize  inputs, tokens                 on the model's thread, serially
+├─ forward   pass, sequences, tokens, padded_tokens, kv.allocs, kv.evictions, kv.grows
+├─ forward   … one per packed pass (at most `embed::PASS_TOKENS` KV positions each)
+└─ pool      normalise_ms                   truncate + L2-normalise, summed, after the last pass
+```
+
+- A `forward` span is one `Model::embed_last`: the packed layers, the last-token gather and
+  final norm, and the download of the pooled rows. The download waits for the GPU, so the span
+  is the pass's real device time (the GPU isn't synced between layers; there's no attention
+  vs matmul split here, see `examples/embed_bench.rs` for that).
+- `padded_tokens` is KV positions reserved past the tokens: each input takes whole
+  `blocks::BLOCK` (256) blocks, so a 128-token passage reserves 256. Compute isn't padded;
+  this bounds how many inputs fit a pass.
+- `kv.*` are the shared KV pool's counts during the pass: blocks handed out, cached (prefix)
+  blocks evicted to make room, and device reallocations.
+- The root span ends when the worker replies; JSON encoding and the network are the client
+  span's time minus this one.
+- Embeddings requests are one job each on the model's single worker, queued as interactive:
+  concurrent requests wait in `queued`, they are not merged into one pass.
+
+Spans are built from the request's carried timestamps when it finishes; nothing per token.
+
 ## Metrics
 
 | Instrument | Kind | Attributes | What |
@@ -75,6 +104,25 @@ decode step.
 | `tang_llm.prefix.hit_ratio` | histogram | | Per request: cached / prompt tokens. |
 | `tang_llm.queue.depth` | gauge | | Requests waiting, sampled between batched steps and when one is picked up. |
 | `tang_llm.stream.tokens_per_second` | histogram | | Per request: decode tok/s. |
+
+Embeddings:
+
+| Instrument | Kind | Attributes | What |
+|---|---|---|---|
+| `tang_llm.embed.requests` | counter | `outcome` | Requests finished. |
+| `tang_llm.embed.passages` | counter | | Inputs embedded; `rate()` is passages/s. |
+| `tang_llm.embed.tokens` | counter | | Tokens embedded; `rate()` is tokens/s. |
+| `tang_llm.embed.padded_tokens` | counter | | KV positions reserved past the tokens. |
+| `tang_llm.embed.pass.duration` (s) | histogram | | One packed forward. |
+| `tang_llm.embed.pass.sequences` | histogram | | Inputs in that forward (the batch size). |
+| `tang_llm.embed.pass.tokens` | histogram | | Tokens in that forward. |
+| `tang_llm.embed.tokens_per_second` | histogram | | Per request: tokens / its forwards' wall time. |
+| `tang_llm.embed.queue.wait` (s) | histogram | | Per request: time queued. `tang_llm.queue.depth` is sampled when it's picked up. |
+| `tang_llm.embed.tokenize.duration` (s) | histogram | | Per request: tokenizing, on the model's thread. |
+| `tang_llm.kv.block_allocs` / `.evictions` / `.grows` | counter | | The KV pool during embeddings passes. |
+
+The hooks cost ~3 ns a request with the feature built and export off
+(`examples/embed_overhead.rs`), against tens of milliseconds a request.
 
 Step metrics come from `Engine::step`, so they cover batched and single-stream serving alike.
 

@@ -76,6 +76,8 @@ enum Job {
         inputs: Vec<String>,
         dims: Option<usize>,
         reply: oneshot::Sender<Result<(Vec<Vec<f32>>, usize, String), String>>,
+        /// Its OpenTelemetry trace (empty unless the `otel` feature exports).
+        trace: Trace,
     },
 }
 
@@ -193,6 +195,7 @@ pub trait Backend {
         &mut self,
         _inputs: &[String],
         _dims: Option<usize>,
+        _stats: &mut crate::embed::Stats,
     ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
         anyhow::bail!("this backend doesn't serve embeddings")
     }
@@ -365,8 +368,9 @@ impl<D: ComputeDevice + 'static> Backend for Engine<D> {
         &mut self,
         inputs: &[String],
         dims: Option<usize>,
+        stats: &mut crate::embed::Stats,
     ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
-        Engine::embed(self, inputs, dims)
+        Engine::embed(self, inputs, dims, stats)
     }
     fn vision(&self) -> bool {
         self.model.sees_images()
@@ -798,17 +802,25 @@ where
                     inputs,
                     dims,
                     reply,
+                    mut trace,
                 } => {
                     if reply.is_closed() {
+                        trace.finish_embed(&Default::default(), End::Cancelled, None);
                         return;
                     }
+                    trace.dequeued(|| self.node.queue.len());
+                    let mut stats = crate::embed::Stats::default();
                     let result = match &mut self.engine {
                         None => Err("no model loaded".to_string()),
                         Some((name, e)) => e
-                            .embed(&inputs, dims)
+                            .embed(&inputs, dims, &mut stats)
                             .map(|(v, n)| (v, n, name.clone()))
                             .map_err(|e| format!("{e:#}")),
                     };
+                    match &result {
+                        Ok(_) => trace.finish_embed(&stats, End::Ok, None),
+                        Err(e) => trace.finish_embed(&stats, End::Error, Some(e)),
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -2293,6 +2305,34 @@ mod tests {
             fn model_path(&self, _: &str) -> anyhow::Result<std::path::PathBuf> {
                 Ok("/weights/model.gguf".into())
             }
+            fn embed(
+                &mut self,
+                inputs: &[String],
+                _: Option<usize>,
+                st: &mut crate::embed::Stats,
+            ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+                use std::time::{Duration, SystemTime};
+                let t0 = SystemTime::now();
+                st.tokenize = Some((t0, t0 + Duration::from_millis(1)));
+                for i in 0..2 {
+                    let start = t0 + Duration::from_millis(1 + 10 * i);
+                    st.passes.push(crate::embed::Pass {
+                        start,
+                        end: start + Duration::from_millis(10),
+                        seqs: 2,
+                        tokens: 200,
+                        padded: 312,
+                        pool: crate::blocks::Counters {
+                            allocs: 2,
+                            ..Default::default()
+                        },
+                    });
+                }
+                st.inputs = inputs.len();
+                st.tokens = 400;
+                st.finish_secs = 0.0005;
+                Ok((vec![vec![1.0]; inputs.len()], 400))
+            }
         }
 
         let spans = Spans::default();
@@ -2314,6 +2354,8 @@ mod tests {
             dtype: crate::model::Dtype::F32,
             resources: Default::default(),
             image: None,
+            identity: std::sync::Arc::new(crate::auth::Identity::load_or_create(None).unwrap()),
+            name: "test".into(),
         });
         let mut worker = super::Worker {
             node,
@@ -2345,6 +2387,32 @@ mod tests {
         );
         headers.insert("x-request-id", "req-7".parse().unwrap());
         run(&mut worker, &headers, "m");
+        // An embeddings request, continuing its own incoming trace.
+        let mut eh = HeaderMap::new();
+        eh.insert(
+            "traceparent",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+                .parse()
+                .unwrap(),
+        );
+        let (etx, mut erx) = tokio::sync::oneshot::channel();
+        let ticket = crate::queue::Ticket {
+            id: 2,
+            priority: crate::queue::Priority::Interactive,
+            prompt_tokens: None,
+            since: std::time::Instant::now(),
+            yields: 0,
+        };
+        worker.dispatch(
+            ticket,
+            super::Job::Embed {
+                inputs: vec!["a".into(); 4],
+                dims: None,
+                reply: etx,
+                trace: Trace::incoming(&eh, "interactive", "m", None),
+            },
+        );
+        assert_eq!(erx.try_recv().unwrap().unwrap().1, 400);
         // A model that's gone: an error, a fresh trace.
         run(&mut worker, &HeaderMap::new(), "other");
         crate::telemetry::step(&crate::engine::StepStats {
@@ -2416,6 +2484,30 @@ mod tests {
         assert!(matches!(failed.status, Status::Error { .. }));
         assert!(attr(failed, "request.id").is_none());
 
+        let etrace = TraceId::from_hex("0af7651916cd43dd8448eb211c80319c").unwrap();
+        let eroot = named("embeddings");
+        assert_eq!(eroot.len(), 1);
+        let eroot = eroot[0];
+        assert_eq!(eroot.span_context.trace_id(), etrace);
+        assert_eq!(eroot.parent_span_id.to_string(), "b7ad6b7169203331");
+        assert_eq!(eroot.span_kind, SpanKind::Server);
+        assert_eq!(attr(eroot, "inputs"), Some(V::I64(4)));
+        assert_eq!(attr(eroot, "passes"), Some(V::I64(2)));
+        let under = |n: &str| -> Vec<&SpanData> {
+            got.iter()
+                .filter(|s| s.name == n && s.parent_span_id == eroot.span_context.span_id())
+                .collect()
+        };
+        assert_eq!(under("queued").len(), 1);
+        assert_eq!(under("tokenize").len(), 1);
+        assert_eq!(under("pool").len(), 1);
+        let fw = under("forward");
+        assert_eq!(fw.len(), 2);
+        assert_eq!(attr(fw[0], "sequences"), Some(V::I64(2)));
+        assert_eq!(attr(fw[0], "tokens"), Some(V::I64(200)));
+        assert_eq!(attr(fw[0], "padded_tokens"), Some(V::I64(312)));
+        assert_eq!(attr(fw[0], "kv.allocs"), Some(V::I64(2)));
+
         mp.force_flush().unwrap();
         let names = metrics.0.lock().unwrap().clone();
         for m in [
@@ -2425,6 +2517,16 @@ mod tests {
             "tang_llm.prefix.hit_ratio",
             "tang_llm.queue.depth",
             "tang_llm.stream.tokens_per_second",
+            "tang_llm.embed.requests",
+            "tang_llm.embed.passages",
+            "tang_llm.embed.tokens",
+            "tang_llm.embed.pass.duration",
+            "tang_llm.embed.pass.sequences",
+            "tang_llm.embed.pass.tokens",
+            "tang_llm.embed.tokens_per_second",
+            "tang_llm.embed.queue.wait",
+            "tang_llm.embed.tokenize.duration",
+            "tang_llm.kv.block_allocs",
         ] {
             assert!(names.iter().any(|n| n == m), "{m} missing from {names:?}");
         }
@@ -2952,11 +3054,18 @@ fn usage_json(u: &Usage) -> Value {
 /// `POST /v1/embeddings` (OpenAI): `input` a string or an array of strings, `dimensions`
 /// optional (Matryoshka truncation, then re-normalised), `encoding_format` `float` or
 /// `base64` (little-endian f32). Token-id inputs aren't taken.
-async fn embeddings(State(app): State<App>, Json(body): Json<Value>) -> Response {
+async fn embeddings(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let (inputs, dims, base64) = match parse_embeddings(&body) {
         Ok(x) => x,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let rid = request_id(&headers);
+    let trace = Trace::incoming(&headers, "interactive", model, rid.as_deref());
     let (tx, rx) = oneshot::channel();
     app.node.queue.push(
         Priority::Interactive,
@@ -2965,6 +3074,7 @@ async fn embeddings(State(app): State<App>, Json(body): Json<Value>) -> Response
             inputs,
             dims,
             reply: tx,
+            trace,
         },
     );
     let (vecs, tokens, model) = match rx.await {

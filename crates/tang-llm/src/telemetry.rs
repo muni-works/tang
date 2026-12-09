@@ -81,6 +81,8 @@ mod imp {
         pub fn dequeued(&mut self, _queue_depth: impl FnOnce() -> usize) {}
         #[inline(always)]
         pub fn finish(self, _: &Usage, _: End, _: u32, _: Option<&str>) {}
+        #[inline(always)]
+        pub fn finish_embed(self, _: &crate::embed::Stats, _: End, _: Option<&str>) {}
     }
 
     #[inline(always)]
@@ -138,6 +140,19 @@ mod imp {
         ds_syncs: Counter<u64>,
         ds_arena: Gauge<u64>,
         glm5_stage: Histogram<f64>,
+        emb_requests: Counter<u64>,
+        emb_passages: Counter<u64>,
+        emb_tokens: Counter<u64>,
+        emb_padded: Counter<u64>,
+        emb_pass_secs: Histogram<f64>,
+        emb_pass_seqs: Histogram<u64>,
+        emb_pass_tokens: Histogram<u64>,
+        emb_tok_s: Histogram<f64>,
+        emb_wait: Histogram<f64>,
+        emb_tokenize: Histogram<f64>,
+        kv_allocs: Counter<u64>,
+        kv_evictions: Counter<u64>,
+        kv_grows: Counter<u64>,
         /// `kind` = decode | mixed | prefill, built once.
         kinds: [[KeyValue; 1]; 3],
     }
@@ -244,6 +259,86 @@ mod imp {
                 .with_boundaries(vec![
                     0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 100.0,
                 ])
+                .build(),
+            emb_requests: meter
+                .u64_counter("tang_llm.embed.requests")
+                .with_description("Embeddings requests finished, by outcome")
+                .build(),
+            emb_passages: meter
+                .u64_counter("tang_llm.embed.passages")
+                .with_unit("{passage}")
+                .with_description("Inputs embedded (rate: passages/s)")
+                .build(),
+            emb_tokens: meter
+                .u64_counter("tang_llm.embed.tokens")
+                .with_unit("{token}")
+                .with_description("Tokens embedded (rate: tokens/s)")
+                .build(),
+            emb_padded: meter
+                .u64_counter("tang_llm.embed.padded_tokens")
+                .with_unit("{token}")
+                .with_description("KV positions reserved past the tokens (whole blocks per input)")
+                .build(),
+            emb_pass_secs: meter
+                .f64_histogram("tang_llm.embed.pass.duration")
+                .with_unit("s")
+                .with_description(
+                    "One packed embeddings forward, through the pooled rows' download",
+                )
+                .with_boundaries(vec![
+                    0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 1.0, 2.0,
+                ])
+                .build(),
+            emb_pass_seqs: meter
+                .u64_histogram("tang_llm.embed.pass.sequences")
+                .with_description("Inputs in one packed embeddings forward (the batch size)")
+                .with_boundaries(vec![
+                    1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0,
+                ])
+                .build(),
+            emb_pass_tokens: meter
+                .u64_histogram("tang_llm.embed.pass.tokens")
+                .with_unit("{token}")
+                .with_description("Tokens in one packed embeddings forward")
+                .with_boundaries(vec![
+                    64.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 6144.0, 8192.0, 16384.0,
+                ])
+                .build(),
+            emb_tok_s: meter
+                .f64_histogram("tang_llm.embed.tokens_per_second")
+                .with_unit("{token}/s")
+                .with_description("Per request: tokens over its forward passes' wall time")
+                .with_boundaries(vec![
+                    1e3, 2.5e3, 5e3, 1e4, 1.5e4, 2e4, 3e4, 4e4, 5e4, 6e4, 8e4, 1e5, 1.5e5,
+                ])
+                .build(),
+            emb_wait: meter
+                .f64_histogram("tang_llm.embed.queue.wait")
+                .with_unit("s")
+                .with_description("Per request: arrival to the worker picking it up")
+                .with_boundaries(vec![
+                    0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+                ])
+                .build(),
+            emb_tokenize: meter
+                .f64_histogram("tang_llm.embed.tokenize.duration")
+                .with_unit("s")
+                .with_description("Per request: tokenizing its inputs, on the model's thread")
+                .with_boundaries(vec![
+                    0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25,
+                ])
+                .build(),
+            kv_allocs: meter
+                .u64_counter("tang_llm.kv.block_allocs")
+                .with_description("KV pool blocks handed out (embeddings passes)")
+                .build(),
+            kv_evictions: meter
+                .u64_counter("tang_llm.kv.evictions")
+                .with_description("Cached KV blocks evicted to make room (embeddings passes)")
+                .build(),
+            kv_grows: meter
+                .u64_counter("tang_llm.kv.grows")
+                .with_description("KV pool device reallocations (embeddings passes)")
                 .build(),
             kinds: [
                 [KeyValue::new("kind", "decode")],
@@ -434,6 +529,138 @@ mod imp {
                 now,
                 vec![KeyValue::new("outcome", end.as_str())],
             );
+            root.end_with_timestamp(now);
+        }
+    }
+
+    impl Trace {
+        /// Emit an embeddings request's spans, ending now: `embeddings` (server) with
+        /// `queued`, `tokenize`, one `forward` per packed pass and `pool` (truncate and
+        /// normalise, summed, after the last pass), and its metrics.
+        pub fn finish_embed(self, st: &crate::embed::Stats, end: End, error: Option<&str>) {
+            let Some(inst) = INST.get() else { return };
+            inst.emb_requests
+                .add(1, &[KeyValue::new("outcome", end.as_str())]);
+            let fwd: f64 = st
+                .passes
+                .iter()
+                .map(|p| {
+                    p.end
+                        .duration_since(p.start)
+                        .unwrap_or_default()
+                        .as_secs_f64()
+                })
+                .sum();
+            if end == End::Ok {
+                inst.emb_passages.add(st.inputs as u64, &[]);
+                inst.emb_tokens.add(st.tokens as u64, &[]);
+                if fwd > 0.0 {
+                    inst.emb_tok_s.record(st.tokens as f64 / fwd, &[]);
+                }
+            }
+            let mut pool = crate::blocks::Counters::default();
+            let mut padded = 0;
+            for p in &st.passes {
+                inst.emb_pass_secs.record(
+                    p.end
+                        .duration_since(p.start)
+                        .unwrap_or_default()
+                        .as_secs_f64(),
+                    &[],
+                );
+                inst.emb_pass_seqs.record(p.seqs as u64, &[]);
+                inst.emb_pass_tokens.record(p.tokens as u64, &[]);
+                padded += p.padded as u64;
+                pool.allocs += p.pool.allocs;
+                pool.evictions += p.pool.evictions;
+                pool.grows += p.pool.grows;
+            }
+            inst.emb_padded.add(padded, &[]);
+            inst.kv_allocs.add(pool.allocs, &[]);
+            inst.kv_evictions.add(pool.evictions, &[]);
+            inst.kv_grows.add(pool.grows, &[]);
+            if let Some((a, b)) = st.tokenize {
+                inst.emb_tokenize
+                    .record(b.duration_since(a).unwrap_or_default().as_secs_f64(), &[]);
+            }
+            let Some(l) = self.0 else { return };
+            let now = SystemTime::now();
+            let dequeued = l.dequeued.unwrap_or(now).max(l.received);
+            let wait = dequeued.duration_since(l.received).unwrap_or_default();
+            inst.emb_wait.record(wait.as_secs_f64(), &[]);
+
+            let t = &inst.tracer;
+            let mut root = t
+                .span_builder("embeddings")
+                .with_kind(SpanKind::Server)
+                .with_start_time(l.received)
+                .with_attributes(l.common.clone())
+                .start_with_context(t, &l.parent);
+            root.set_attribute(KeyValue::new("outcome", end.as_str()));
+            root.set_attribute(KeyValue::new("inputs", st.inputs as i64));
+            root.set_attribute(KeyValue::new("tokens", st.tokens as i64));
+            root.set_attribute(KeyValue::new("passes", st.passes.len() as i64));
+            root.set_attribute(KeyValue::new("forward_ms", fwd * 1e3));
+            if end == End::Error {
+                root.set_status(Status::error(error.unwrap_or("error").to_string()));
+            }
+            let cx = l
+                .parent
+                .with_remote_span_context(root.span_context().clone());
+            let child =
+                |name: &'static str, from: SystemTime, to: SystemTime, attrs: Vec<KeyValue>| {
+                    let mut s = t
+                        .span_builder(name)
+                        .with_start_time(from)
+                        .with_attributes(attrs)
+                        .start_with_context(t, &cx);
+                    s.end_with_timestamp(to);
+                };
+            child(
+                "queued",
+                l.received,
+                dequeued,
+                vec![
+                    KeyValue::new("priority", l.priority),
+                    KeyValue::new("queue.wait_ms", wait.as_secs_f64() * 1e3),
+                ],
+            );
+            if let Some((a, b)) = st.tokenize {
+                child(
+                    "tokenize",
+                    a,
+                    b,
+                    vec![
+                        KeyValue::new("inputs", st.inputs as i64),
+                        KeyValue::new("tokens", st.tokens as i64),
+                    ],
+                );
+            }
+            for (i, p) in st.passes.iter().enumerate() {
+                child(
+                    "forward",
+                    p.start,
+                    p.end,
+                    vec![
+                        KeyValue::new("pass", i as i64),
+                        KeyValue::new("sequences", p.seqs as i64),
+                        KeyValue::new("tokens", p.tokens as i64),
+                        KeyValue::new("padded_tokens", p.padded as i64),
+                        KeyValue::new("kv.allocs", p.pool.allocs as i64),
+                        KeyValue::new("kv.evictions", p.pool.evictions as i64),
+                        KeyValue::new("kv.grows", p.pool.grows as i64),
+                    ],
+                );
+            }
+            if let Some(last) = st.passes.last() {
+                let to = last.end + Duration::from_secs_f64(st.finish_secs);
+                child(
+                    "pool",
+                    last.end,
+                    to.min(now).max(last.end),
+                    vec![KeyValue::new("normalise_ms", st.finish_secs * 1e3)],
+                );
+            }
             root.end_with_timestamp(now);
         }
     }
