@@ -1145,6 +1145,22 @@ pub trait ComputeDevice: Send + 'static {
         )
     }
 
+    /// Causal attention for several whole sequences in one call (embedding batches): sequence
+    /// `i` holds rows `segs[i].1 .. segs[i].1 + segs[i].2` of `q` (`[rows, nh * hd]`, already
+    /// scaled as [`kv_attention_paged`](Self::kv_attention_paged) wants), its keys at positions
+    /// `0..len` of its pages, no window. `None`: not implemented here; call
+    /// `kv_attention_paged` per sequence.
+    fn kv_attention_paged_segs(
+        &self,
+        _q: &Self::Buffer,
+        _k_pool: &Self::Buffer,
+        _v_pool: &Self::Buffer,
+        _segs: &[(Pages<Self::Buffer>, usize, usize)],
+        _shape: (usize, usize, usize),
+    ) -> Option<Self::Buffer> {
+        None
+    }
+
     /// Attention for one new token from each of several sequences (batched decode): row `i`
     /// of `qkv` (`[rows, (nh + 2*nkv) * hd]`) is at position `rows.pos[i]` of its own paged
     /// cache. Does what [`attention_prep_paged`](Self::attention_prep_paged), a

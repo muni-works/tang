@@ -911,6 +911,57 @@ impl CudaComputeDevice {
     /// Attention over a KV cache (see `ComputeDevice::kv_attention_window`): split-KV for
     /// decode, tiled for batches. `bidir`: every query sees the whole batch.
     #[allow(clippy::too_many_arguments)]
+    /// [`crate::ComputeDevice::kv_attention_paged_segs`]: `attn_prefill_segs`, one launch for
+    /// every sequence. None when the shape or the pages don't fit the kernel.
+    pub(super) fn attention_segs_llm(
+        &self,
+        q: &CudaBuffer,
+        k: &CudaBuffer,
+        v: &CudaBuffer,
+        segs: &[(crate::Pages<CudaBuffer>, usize, usize)],
+        (nh, nkv, d): (usize, usize, usize),
+    ) -> Option<CudaBuffer> {
+        let first = segs.first()?;
+        let sh = first.0.shift();
+        if d > 128 || nh % nkv != 0 || segs.iter().any(|s| s.0.shift() != sh || s.2 == 0) {
+            return None;
+        }
+        let mut tq = None;
+        let q = self.as_f32(q, &mut tq);
+        let bf16 = Self::kv_bf16(k, v);
+        let rows: usize = segs.iter().map(|s| s.1 + s.2).max()?;
+        let longest = segs.iter().map(|s| s.2).max()?;
+        let mut ids = Vec::new();
+        let mut meta = Vec::with_capacity(segs.len() * 3);
+        for (pages, row, len) in segs {
+            meta.extend([*row as u32, *len as u32, ids.len() as u32]);
+            ids.extend_from_slice(pages.ids);
+        }
+        let table = self.upload_u32(&ids);
+        let meta = self.upload_u32(&meta);
+        let mut out = self.pool_alloc_uninit_f32(rows * nh * d);
+        let bq: u32 = 32;
+        let (nh_u, nkv_u, d_u) = (nh as u32, nkv as u32, d as u32);
+        let f = self.kv_func(llm_cuda::ATTENTION_CUDA, "attn_prefill_segs", bf16);
+        let mut lb = self.stream.launch_builder(&f);
+        lb.arg(q.f32_data());
+        kv_arg(&mut lb, k);
+        kv_arg(&mut lb, v);
+        unsafe {
+            lb.arg(out.f32_data_mut())
+                .arg(&nh_u)
+                .arg(&nkv_u)
+                .arg(&d_u)
+                .arg(&bq)
+                .arg(table.f32_data())
+                .arg(&sh)
+                .arg(meta.f32_data())
+                .launch(blocks((longest.div_ceil(bq as usize), nh, segs.len()), 256))
+                .unwrap();
+        }
+        Some(self.finish(out))
+    }
+
     pub(super) fn attention_llm(
         &self,
         q: &CudaBuffer,

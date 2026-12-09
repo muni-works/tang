@@ -4785,6 +4785,17 @@ impl ComputeDevice for CudaComputeDevice {
         )
     }
 
+    fn kv_attention_paged_segs(
+        &self,
+        q: &CudaBuffer,
+        k_pool: &CudaBuffer,
+        v_pool: &CudaBuffer,
+        segs: &[(crate::Pages<CudaBuffer>, usize, usize)],
+        shape: (usize, usize, usize),
+    ) -> Option<CudaBuffer> {
+        self.attention_segs_llm(q, k_pool, v_pool, segs, shape)
+    }
+
     fn attention_paged_rows(
         &self,
         qkv: &CudaBuffer,
