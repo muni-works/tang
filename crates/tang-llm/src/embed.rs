@@ -45,6 +45,15 @@ pub fn padding(lens: &[usize], block: usize) -> usize {
 /// past a few thousand tokens a pass, so this stays small (~0.9 GB of KV for Qwen3-0.6B).
 pub const PASS_TOKENS: usize = 8192;
 
+/// The pass budget: `TANG_EMBED_PASS_TOKENS` if set (at least one block), else [`PASS_TOKENS`].
+/// Independent of the context window, which bounds each input, not the pass.
+pub fn pass_tokens() -> usize {
+    std::env::var("TANG_EMBED_PASS_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(PASS_TOKENS, |n| n.max(crate::blocks::BLOCK))
+}
+
 /// Truncate to `dims` (Matryoshka) if given, then L2-normalise.
 pub fn finish(mut v: Vec<f32>, dims: Option<usize>) -> Vec<f32> {
     if let Some(d) = dims {

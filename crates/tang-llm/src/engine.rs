@@ -1142,7 +1142,9 @@ impl<D: ComputeDevice> Engine<D> {
         let lens: Vec<usize> = ids.iter().map(Vec::len).collect();
         stats.inputs = inputs.len();
         stats.tokens = lens.iter().sum();
-        let budget = crate::embed::PASS_TOKENS.min(self.model.max_ctx());
+        // The pass budget bounds positions across the pass, not one sequence: --ctx only caps
+        // each input (a small --ctx would otherwise shrink passes to a handful of inputs).
+        let budget = crate::embed::pass_tokens();
         let mut out = Vec::with_capacity(inputs.len());
         for r in crate::embed::passes(&lens, budget, crate::blocks::BLOCK) {
             let seqs: Vec<&[u32]> = ids[r.clone()].iter().map(Vec::as_slice).collect();
