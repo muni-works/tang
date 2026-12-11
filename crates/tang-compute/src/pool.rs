@@ -14,6 +14,21 @@ const MAX_PER_BUCKET: usize = 32;
 /// When free VRAM falls below this fraction of total, evict all cached buffers.
 const LOW_VRAM_FRACTION: f64 = 0.08;
 
+/// Cap on bytes the pool keeps cached, from `TANG_POOL_MAX_MB` (unset: no cap). The pressure
+/// evictor only fires when the whole card is ~92% full, so on a shared GPU one process's pool
+/// can grow into memory another service needs (mew, 2026-12-10: tang-embed's pool grew from
+/// ~2 GB to 16 GB after a neighbour exited, and the chat server then OOMed at load). With a
+/// cap, a buffer returned past it is freed instead of cached.
+fn max_cached_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("TANG_POOL_MAX_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(usize::MAX, |mb| mb.saturating_mul(1024 * 1024))
+    })
+}
+
 pub struct BufferPool {
     f32_free: HashMap<usize, Vec<CudaSlice<f32>>>,
     bf16_free: HashMap<usize, Vec<CudaSlice<u16>>>,
@@ -86,7 +101,9 @@ impl BufferPool {
             self.n_buckets += 1;
             Vec::new()
         });
-        if bucket.len() >= MAX_PER_BUCKET {
+        if bucket.len() >= MAX_PER_BUCKET
+            || self.cached_bytes.saturating_add(len * 4) > max_cached_bytes()
+        {
             self.evictions += 1;
             // drop slice — cudaFree
         } else {
@@ -100,7 +117,9 @@ impl BufferPool {
             self.n_buckets += 1;
             Vec::new()
         });
-        if bucket.len() >= MAX_PER_BUCKET {
+        if bucket.len() >= MAX_PER_BUCKET
+            || self.cached_bytes.saturating_add(len * 2) > max_cached_bytes()
+        {
             self.evictions += 1;
             // drop slice — cudaFree
         } else {
