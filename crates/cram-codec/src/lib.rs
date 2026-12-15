@@ -71,6 +71,7 @@ pub mod learned;
 pub mod linalg;
 pub mod lmodel3;
 pub mod lorenzo;
+pub mod lossless;
 pub mod rans;
 pub mod shipdec;
 pub mod tensorize;

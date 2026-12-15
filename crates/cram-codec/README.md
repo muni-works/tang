@@ -41,6 +41,22 @@ Examples (`cargo run --release -p cram-codec --example <name>`):
 `roundtrip` (the snippet above, all bounds), `tc` / `qtt` (encode and decode
 raw little-endian `.f32` files from the command line).
 
+## Lossless front ends
+
+`cram_codec::lossless` codes data exactly where its structure beats a
+generic byte coder:
+
+- `arans` — adaptive multi-symbol rANS; the model runs forward in encoder
+  and decoder, so no tables are sent.
+- `intcol` — exact `u64` columns (raw, delta or sorted delta, whichever is
+  smallest) in independently decodable blocks with a seek index.
+- `graph` — link-graph adjacency in original link order, destinations
+  coded as in-degree ranks.
+
+The `lore_links` example applies them to lore's `links.db` (dump and
+rebuild scripts in `tools/lore_links/`). Text columns there still go to
+zstd; cram does not model text yet.
+
 ## Features
 
 - `default = []` — CPU encoders and decoders; dependencies are `tang-la`,

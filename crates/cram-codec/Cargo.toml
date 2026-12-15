@@ -48,4 +48,8 @@ name = "cram"
 path = "src/bin/cram.rs"
 required-features = ["container"]
 
+[[example]]
+name = "lore_links"
+required-features = ["container"]
+
 [dev-dependencies]
