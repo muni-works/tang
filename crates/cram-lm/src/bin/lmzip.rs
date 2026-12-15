@@ -298,7 +298,7 @@ fn qdump<D: ComputeDevice>(lm: &Lm<D>, inp: &Path, out: &Path, o: &Opts) -> Resu
         table.cumulative(&q, &mut cum);
         let mut h = 0xcbf29ce484222325u64;
         for &x in &cum {
-            h = (h ^ x as u32 as u64).wrapping_mul(0x100000001b3);
+            h = (h ^ x as u64).wrapping_mul(0x100000001b3);
         }
         let raw = logits.iter().fold(0u64, |a, &x| {
             a.wrapping_mul(31).wrapping_add(x.to_bits() as u64)
