@@ -89,6 +89,12 @@ fn main() -> Result<()> {
             &pos,
             &o,
         ),
+        #[cfg(feature = "metal")]
+        "metal" => run(
+            tang_compute::MetalDevice::new().context("no Metal device")?,
+            &pos,
+            &o,
+        ),
         d => bail!("device {d} not built in"),
     }
 }
@@ -141,6 +147,7 @@ fn schedule<D: ComputeDevice>(
     batch: usize,
     mut f: impl FnMut(usize, usize, &[f32]) -> Result<u32>,
 ) -> Result<()> {
+    let (mut fwd, mut host) = (0f64, 0f64);
     for group in (0..lens.len()).collect::<Vec<_>>().chunks(batch.max(1)) {
         let mut caches: Vec<_> = group.iter().map(|_| lm.model.new_cache()).collect();
         let mut last: Vec<u32> = vec![lm.start; group.len()];
@@ -161,13 +168,19 @@ fn schedule<D: ComputeDevice>(
                         all: false,
                     })
                     .collect();
-                lm.model.forward_batch(&mut segs)?
+                let t = Instant::now();
+                let r = lm.model.forward_batch(&mut segs)?;
+                fwd += t.elapsed().as_secs_f64();
+                r
             };
+            let t = Instant::now();
             for (k, &j) in active.iter().enumerate() {
                 last[j] = f(group[j], step, &logits[k])?;
             }
+            host += t.elapsed().as_secs_f64();
         }
     }
+    eprintln!("schedule: forward {fwd:.1}s, tables+coding {host:.1}s");
     Ok(())
 }
 

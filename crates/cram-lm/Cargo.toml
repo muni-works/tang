@@ -16,3 +16,4 @@ tokenizers = { workspace = true }
 
 [features]
 cuda = ["tang-llm/cuda", "tang-compute/cuda"]
+metal = ["tang-llm/metal", "tang-compute/metal"]
