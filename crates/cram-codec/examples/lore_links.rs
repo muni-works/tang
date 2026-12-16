@@ -44,14 +44,18 @@ fn zstd_d(x: &[u8]) -> Vec<u8> {
 fn rd_u32(p: &str) -> Vec<u32> {
     fs::read(p)
         .unwrap()
-        .as_chunks::<4>().0.iter()
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 fn rd_i64(p: &str) -> Vec<i64> {
     fs::read(p)
         .unwrap()
-        .as_chunks::<8>().0.iter()
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|c| i64::from_le_bytes(*c))
         .collect()
 }
