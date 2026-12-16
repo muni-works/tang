@@ -178,6 +178,18 @@ fn sgm(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) d
 @group(0) @binding(3) var<storage, read> inside: array<u32>; // left then right
 @group(0) @binding(4) var<storage, read> offtab: array<f32>;
 @group(0) @binding(5) var<storage, read_write> disp0: array<u32>;
+// Per pixel, for the uniqueness confidence the host finishes: the raw census
+// cost at the winner (bits 8..16) and the best raw cost outside winner ± 1
+// (bits 0..8); 0xffffffff where the winner stage rejected the pixel.
+@group(0) @binding(6) var<storage, read_write> rawc: array<u32>;
+@group(0) @binding(7) var<storage, read> w_census: array<vec2<u32>>;
+
+fn raw_cost(b: u32, i: u32, x: u32, d: u32) -> u32 {
+    if (d > x) { return MAXC; }
+    let cl = w_census[(b * 2u) * W * H + i];
+    let cr = w_census[(b * 2u + 1u) * W * H + i - d];
+    return countOneBits(cl.x ^ cr.x) + countOneBits(cl.y ^ cr.y);
+}
 
 @compute @workgroup_size(64)
 fn wta(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -197,6 +209,7 @@ fn wta(@builtin(global_invocation_id) gid: vec3<u32>) {
     let cmin = best >> 8u;
     if (dbest == 0u || dbest + 1u >= DD || dbest > x) {
         disp0[o] = NANB;
+        rawc[o] = 0xffffffffu;
         return;
     }
     if (LR) {
@@ -210,6 +223,7 @@ fn wta(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dr = i32(rb & 0xffu);
         if (abs(dr - i32(dbest)) > 1) {
             disp0[o] = NANB;
+            rawc[o] = 0xffffffffu;
             return;
         }
     }
@@ -225,6 +239,12 @@ fn wta(@builtin(global_invocation_id) gid: vec3<u32>) {
     let xr2 = i32(x) - i32(rd);
     let ok = w_tex[o] != 0u && inside[i] != 0u && xr2 >= 0 && inside[W * H + row + u32(xr2)] != 0u;
     disp0[o] = select(NANB, bitcast<u32>(disp), ok);
+    var second = 255u;
+    for (var d = 0u; d < DD; d++) {
+        if (d + 1u < dbest || d > dbest + 1u) { second = min(second, raw_cost(b, i, x, d)); }
+    }
+    let best_raw = raw_cost(b, i, x, dbest);
+    rawc[o] = select(0xffffffffu, second | (best_raw << 8u), ok);
 }
 
 // ---- 5. 3x3 median, NaN as absent ------------------------------------------

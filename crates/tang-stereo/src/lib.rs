@@ -68,6 +68,8 @@ pub struct StereoOut {
     pub disp: Vec<f32>,
     /// Depth along the rectified left z (metres), NaN where invalid.
     pub depth: Vec<f32>,
+    /// `0..=1` uniqueness confidence (the CPU's `Disparity::conf`), 0 where invalid.
+    pub conf: Vec<f32>,
     /// The rectified left image (`w × h`).
     pub rect_left: Vec<u8>,
 }
@@ -86,6 +88,7 @@ struct Batch {
     _tex: wgpu::Buffer,
     agg: wgpu::Buffer,
     disp0: wgpu::Buffer,
+    rawc: wgpu::Buffer,
     disp1: wgpu::Buffer,
     staging: wgpu::Buffer,
     bg_rect: wgpu::BindGroup,
@@ -337,7 +340,8 @@ impl GpuMatcher {
         let agg = buf("agg", n64 * wh * p.dmax as u64 * 4, U::STORAGE | U::COPY_DST);
         let disp0 = buf("disp0", n64 * wh * 4, U::STORAGE | U::COPY_SRC);
         let disp1 = buf("disp1", n64 * wh * 4, U::STORAGE | U::COPY_SRC);
-        let staging = buf("staging", n64 * wh * 4 * 2, U::MAP_READ | U::COPY_DST);
+        let rawc = buf("rawc", n64 * wh * 4, U::STORAGE | U::COPY_SRC);
+        let staging = buf("staging", n64 * wh * 4 * 3, U::MAP_READ | U::COPY_DST);
         let bg = |k: &Kernel, bufs: &[&wgpu::Buffer]| {
             let entries: Vec<wgpu::BindGroupEntry> = bufs
                 .iter()
@@ -349,7 +353,7 @@ impl GpuMatcher {
         let bg_rect = bg(&self.k_rect, &[&self.uni, &luma, &self.remap_idx, &self.remap_w, &rect]);
         let bg_census = bg(&self.k_census, &[&rect, &census, &tex]);
         let bg_sgm = self.lines.iter().map(|(l, _)| bg(&self.k_sgm, &[&census, l, &agg])).collect();
-        let bg_wta = bg(&self.k_wta, &[&self.uni, &agg, &tex, &self.inside, &self.offtab, &disp0]);
+        let bg_wta = bg(&self.k_wta, &[&self.uni, &agg, &tex, &self.inside, &self.offtab, &disp0, &rawc, &census]);
         let bg_median = bg(&self.k_median, &[&disp0, &disp1]);
         self.batch = Some(Batch {
             cap: n,
@@ -359,6 +363,7 @@ impl GpuMatcher {
             _tex: tex,
             agg,
             disp0,
+            rawc,
             disp1,
             staging,
             bg_rect,
@@ -425,8 +430,9 @@ impl GpuMatcher {
         for k in 0..n {
             enc.copy_buffer_to_buffer(&b.rect, (2 * k * wh * 4) as u64, &b.staging, bytes + (k * wh * 4) as u64, (wh * 4) as u64);
         }
+        enc.copy_buffer_to_buffer(&b.rawc, 0, &b.staging, 2 * bytes, bytes);
         self.queue.submit(Some(enc.finish()));
-        let slice = b.staging.slice(..2 * bytes);
+        let slice = b.staging.slice(..3 * bytes);
         slice.map_async(wgpu::MapMode::Read, |r| r.expect("map staging"));
         self.device.poll(wgpu::PollType::Wait).expect("poll");
         let out = {
@@ -437,18 +443,29 @@ impl GpuMatcher {
                 .map(|k| {
                     let mut disp = Vec::with_capacity(wh);
                     let mut depth = Vec::with_capacity(wh);
-                    for &bits in &words[k * wh..(k + 1) * wh] {
+                    let mut conf = Vec::with_capacity(wh);
+                    let raws = &words[2 * n * wh + k * wh..2 * n * wh + (k + 1) * wh];
+                    for (&bits, &raw) in words[k * wh..(k + 1) * wh].iter().zip(raws) {
                         let d = f32::from_bits(bits);
                         if d.is_finite() && d > 0.0 {
                             disp.push(d);
                             depth.push(fb / d);
+                            // The CPU's expression on its own f32 values. A pixel the
+                            // median revived was rejected by the winner: conf 0.
+                            conf.push(if raw == u32::MAX {
+                                0.0
+                            } else {
+                                let (second_raw, best_raw) = ((raw & 0xff) as f32, (raw >> 8) as f32);
+                                if second_raw <= 0.0 || second_raw >= 255.0 { 0.0 } else { ((second_raw - best_raw) / second_raw).max(0.0) }
+                            });
                         } else {
                             disp.push(f32::NAN);
                             depth.push(f32::NAN);
+                            conf.push(0.0);
                         }
                     }
                     let r = &words[n * wh + k * wh..n * wh + (k + 1) * wh];
-                    StereoOut { disp, depth, rect_left: r.iter().map(|&v| v as u8).collect() }
+                    StereoOut { disp, depth, conf, rect_left: r.iter().map(|&v| v as u8).collect() }
                 })
                 .collect()
         };
