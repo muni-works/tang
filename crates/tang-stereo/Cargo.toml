@@ -1,0 +1,16 @@
+[package]
+name = "tang-stereo"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Census + semi-global stereo matching on the GPU (wgpu/WGSL), bit-identical to a CPU reference"
+repository.workspace = true
+keywords = ["stereo", "sgm", "gpu", "wgpu", "disparity"]
+categories = ["computer-vision", "science"]
+include = ["src/**/*"]
+
+[dependencies]
+wgpu = { workspace = true }
+bytemuck = { workspace = true }
+pollster = { workspace = true }

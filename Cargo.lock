@@ -6756,6 +6756,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tang-stereo"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "tang-tensor"
 version = "0.1.0"
 dependencies = [

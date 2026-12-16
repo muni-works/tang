@@ -22,6 +22,7 @@ members = [
     "crates/tang-compile",
     "crates/tang-compute",
     "crates/tang-3dgs",
+    "crates/tang-stereo",
     "crates/tang-holo",
     "crates/tang-sheffer",
     "crates/tang-sheffer-wasm",
