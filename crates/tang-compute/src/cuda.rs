@@ -649,13 +649,20 @@ impl CudaComputeDevice {
         }
 
         // Find CUDA include path for mma.h etc
+        // (aarch64-linux: Jetson/JetPack; sbsa-linux: Grace and other arm64 servers)
         let mut include_paths = Vec::new();
-        for candidate in &[
+        let home = std::env::var("CUDA_HOME")
+            .ok()
+            .map(|h| format!("{h}/include"));
+        for candidate in home.iter().map(String::as_str).chain([
             "/usr/local/cuda/include",
             "/usr/local/cuda/targets/x86_64-linux/include",
-        ] {
+            "/usr/local/cuda/targets/aarch64-linux/include",
+            "/usr/local/cuda/targets/sbsa-linux/include",
+        ]) {
             if std::path::Path::new(candidate).exists() {
                 include_paths.push(candidate.to_string());
+                break;
             }
         }
 
