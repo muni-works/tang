@@ -852,6 +852,11 @@ impl TensorGraph {
         mut s: String,
         reads: Vec<usize>,
     ) -> Option<WgslKernel> {
+        // inlined comps are expanded with affine coords only: a gathered
+        // read anywhere in the kernel takes the untiled path
+        if self.inlines_gather(root, &|p| !reads.contains(&p)) {
+            return None;
+        }
         let c = self.comp_at(root).unwrap();
         // the reduction this kernel chunks: root, or the one inlined into
         // root when root is its epilogue map

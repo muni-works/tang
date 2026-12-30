@@ -1763,6 +1763,30 @@ impl TensorGraph {
         found
     }
 
+    /// Whether the kernel of `root` evaluates a gathered read: `root` or a
+    /// comp it expands in place (`inlined(p)`, through reshapes) has a
+    /// gather arg.
+    pub(crate) fn inlines_gather(&self, root: usize, inlined: &dyn Fn(usize) -> bool) -> bool {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![root];
+        while let Some(j) = stack.pop() {
+            if std::mem::replace(&mut seen[j], true) {
+                continue;
+            }
+            let Some(c) = self.comp_at(j) else { continue };
+            if c.has_gather() {
+                return true;
+            }
+            for a in &c.args {
+                let p = self.storage(a.src).n();
+                if inlined(p) {
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    }
+
     /// Live, non-inlined comps: the buffers a backend would allocate.
     pub fn materialized(&self, outputs: &[TensorId]) -> Vec<(TensorId, Vec<Dim>)> {
         let live = self.live(outputs);
@@ -1817,7 +1841,8 @@ impl TensorGraph {
         let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
         // a map read through a reshape stays materialized unless every
         // such reshape is affine (see `View::through_reshape`), in which
-        // case the reshape dissolves into the reader's view
+        // case the reshape dissolves into the reader's view. Reshapes
+        // chain: each link counts against the map at the chain's base
         let reshaped: Vec<bool> = {
             let mut r = vec![false; n];
             for i in 0..n {
@@ -1827,7 +1852,7 @@ impl TensorGraph {
                         .through_reshape(&self.nodes[i].shape, &self.nodes[src.n()].shape)
                         .is_some();
                     if !affine || is_output(i) {
-                        r[src.n()] = true;
+                        r[self.storage(src).n()] = true;
                     }
                 }
             }
@@ -1880,12 +1905,15 @@ impl TensorGraph {
                 }
             }
         }
-        // a map read through a guarded view must stay materialized
+        // a map read through a guarded view must stay materialized, also
+        // when the read goes through a reshape of it (the reshape would
+        // dissolve with the inlined map and leave the reader no source)
         let mut guarded = vec![false; n];
         for i in (0..n).filter(|&i| live[i]) {
             if let Some(c) = self.comp_at(i) {
                 for a in c.args.iter().filter(|a| a.view.guard) {
                     guarded[a.src.n()] = true;
+                    guarded[self.storage(a.src).n()] = true;
                 }
             }
         }
@@ -1916,9 +1944,10 @@ impl TensorGraph {
             n_inputs: self.n_inputs,
         };
         let mut remap: Vec<Option<usize>> = vec![None; n];
-        // an affine reshape of an inlined map dissolves into its readers
+        // an affine reshape of an inlined map dissolves into its readers,
+        // and so does every reshape stacked on it
         let dissolved = |i: usize| match self.nodes[i].op {
-            Op::Reshape(src) => inline[src.n()],
+            Op::Reshape(src) => inline[self.storage(src).n()],
             _ => false,
         };
         for i in (0..n).filter(|&i| live[i] && !inline[i] && !dissolved(i)) {
@@ -2126,9 +2155,10 @@ impl TensorGraph {
     ) -> ExprId {
         let p = arg.src.n();
         // an affine reshape of an inlineable map: read the map directly
-        // (not under a guard: its bounds are the reshape's shape)
+        // (not under a guard: its bounds are the reshape's shape); a chain
+        // of reshapes is walked one link per call
         if let Op::Reshape(src) = self.nodes[p].op {
-            if inline[src.n()] && !arg.view.guard {
+            if inline[self.storage(src).n()] && !arg.view.guard {
                 if let Some(view) = arg
                     .view
                     .through_reshape(&self.nodes[p].shape, &self.nodes[src.n()].shape)
@@ -2766,7 +2796,9 @@ impl TensorGraph {
             let c = self.comp_at(self.tiled_reduction(i).unwrap()).unwrap();
             // tiles stage affine operand regions: a gathered read gets the
             // split (or one thread per point), never a tile
-            if c.has_gather() || self.comp_at(i).unwrap().has_gather() {
+            // (anywhere in what the kernel inlines: the tile emitter expands
+            // inlined comps with affine coords only)
+            if self.inlines_gather(i, &|p| self.nodes[p].inline) {
                 if numel(c.points()) < MANY_POINTS && c.width() <= 8 {
                     self.nodes[i].split = 256;
                 }
@@ -2786,6 +2818,7 @@ impl TensorGraph {
                         .filter(|a| !a.view.depends_on(lane) && recomputable[a.src.n()])
                         .map(|a| a.src.n())
                         .filter(|&p| !is_output(p) && !scan_input[p] && self.comp_at(p).is_some())
+                        .filter(|&p| !self.inlines_gather(p, &|q| self.nodes[q].inline))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -6203,6 +6236,198 @@ mod tests {
         let (fg, outs) = g.substitute_maps_with(&[y], false);
         assert_eq!(fg.count_comps(&outs), 2);
         close(&fg.eval(&[xv, wv], &outs)[0], &want);
+    }
+
+    #[test]
+    fn guarded_read_of_a_reshaped_map_stays_materialized() {
+        // y[i, j, q] = m[i, j, 1 − q] read through an affine reshape of the map
+        // m: the reshape must not dissolve with m (the read is guarded)
+        let mut g = TensorGraph::new();
+        let x = g.input(&[6, 2]);
+        let m = g.map(&[x], |v| v[0] + ExprId::from_f64(1.0)).unwrap();
+        let r = g.reshape(m, &[3, 2, 2]).unwrap();
+        let flip = View {
+            forms: vec![
+                Form::unit(3, 0),
+                Form::unit(3, 1),
+                Form {
+                    coefs: vec![0, 0, -1],
+                    offset: 1,
+                },
+            ],
+            guard: true,
+            gather: None,
+        };
+        let args = vec![Arg { src: r, view: flip }];
+        let y = g.comp(&[3, 2, 2], &[], args, None, |v| vec![v[0]]).unwrap();
+        let xv = ramp(12, 0.5, -1.0);
+        let want: Vec<f64> = (0..12).map(|i| xv[i ^ 1] + 1.0).collect();
+        let (fg, outs) = g.substitute_maps_with(&[y], false);
+        close(&fg.eval(&[xv], &outs)[0], &want);
+    }
+
+    #[test]
+    fn a_kernel_that_inlines_a_gathered_read_is_not_tiled() {
+        // an embedding lookup inlined two comps below a matmul-shaped
+        // reduction: h = emb[tok], gate = (h·gain)·w1ᵀ, out = silu(gate)·w2ᵀ.
+        // The tile emitter expands inlined comps with affine coords only, so
+        // it read emb row 0 for every token.
+        let (b, t, d, ff, vocab) = (50, 2, 16, 32, 8);
+        let mut g = TensorGraph::new();
+        let tok = g.input(&[b, t]);
+        let emb = g.input(&[vocab, d]);
+        let gain = g.input(&[d]);
+        let w1 = g.input(&[ff, d]);
+        let w2 = g.input(&[d, ff]);
+        let h = g.gather(emb, 0, tok, false).unwrap();
+        let hn = g
+            .comp(
+                &[b, t, d],
+                &[],
+                vec![
+                    Arg { src: h, view: View::identity(3, 3) },
+                    Arg { src: gain, view: View::pick(3, &[Some(2)]) },
+                ],
+                None,
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let gate = g
+            .comp(
+                &[b, t, ff],
+                &[d],
+                vec![
+                    Arg { src: hn, view: View::pick(4, &[Some(0), Some(1), Some(3)]) },
+                    Arg { src: w1, view: View::pick(4, &[Some(2), Some(3)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let act = g
+            .map(&[gate], |v| v[0] / (ExprId::from_f64(1.0) + (-v[0]).exp()))
+            .unwrap();
+        let out = g
+            .comp(
+                &[b, t, d],
+                &[ff],
+                vec![
+                    Arg { src: act, view: View::pick(4, &[Some(0), Some(1), Some(3)]) },
+                    Arg { src: w2, view: View::pick(4, &[Some(2), Some(3)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let ins = vec![
+            (0..b * t).map(|i| ((i * 5 + 3) % vocab) as f64).collect::<Vec<_>>(),
+            ramp(vocab * d, 0.37, -1.0),
+            ramp(d, 0.11, 0.5),
+            ramp(ff * d, 0.07, -0.9),
+            ramp(d * ff, 0.05, -0.6),
+        ];
+        let want = g.eval(&ins, &[out]).remove(0);
+        let (cg, o) = g.substitute_maps(&[out]);
+        let (cg, o) = cg.eliminate_common(&o);
+        let (cg, o) = cg.merge_siblings(&o);
+        let (cg, o) = cg.relayout(&o);
+        let (cg, o) = cg.merge_reduce_dims(&o);
+        let (mut cg, o) = cg.split_reduce_dims(&o);
+        cg.schedule_auto(&o);
+        close(&cg.eval(&ins, &o)[0], &want);
+        let inline = |p: usize| cg.nodes[p].inline;
+        let mut gathers = 0;
+        for i in 0..cg.nodes.len() {
+            if cg.comp_at(i).is_some() && !cg.nodes[i].inline && cg.inlines_gather(i, &inline) {
+                gathers += 1;
+                assert_eq!(cg.nodes[i].tile, (0, 0, 0), "node {i} is tiled over a gather");
+            }
+        }
+        assert!(gathers > 0, "the lookup is inlined into some kernel");
+    }
+
+    /// `x + 1` over `[2, 3, 1, 4]`, an affine reshape of it to `[2, 3, 4]`
+    /// and a reshape of that to `top`.
+    fn reshape_chain(top: &[usize]) -> (TensorGraph, TensorId) {
+        let mut g = TensorGraph::new();
+        let x = g.input(&[2, 3, 1, 4]);
+        let m = g.map(&[x], |v| v[0] + ExprId::from_f64(1.0)).unwrap();
+        let r1 = g.reshape(m, &[2, 3, 4]).unwrap();
+        let r2 = g.reshape(r1, top).unwrap();
+        (g, r2)
+    }
+
+    /// `substitute_maps` of `y` (both cost modes) against `want` and the
+    /// interpreter on the source graph; `comps` nodes must remain.
+    fn check_chain(g: &TensorGraph, y: TensorId, xv: &[f64], want: &[f64], comps: usize) {
+        close(&g.eval(&[xv.to_vec()], &[y])[0], want);
+        for cost_aware in [false, true] {
+            let (fg, outs) = g.substitute_maps_with(&[y], cost_aware);
+            close(&fg.eval(&[xv.to_vec()], &outs)[0], want);
+            assert_eq!(fg.count_comps(&outs), comps);
+        }
+    }
+
+    #[test]
+    fn reshape_of_a_reshaped_map_dissolves_with_it() {
+        // y[i, j] = Σ_{k, l} r2[i, j, k, l]·r2[i, j, l, k]: both reshapes are
+        // affine, so the map fuses into the reduction through the chain
+        let (mut g, r2) = reshape_chain(&[2, 3, 2, 2]);
+        let pick = |dims: [usize; 4]| View {
+            forms: dims.iter().map(|&d| Form::unit(4, d)).collect(),
+            guard: false,
+            gather: None,
+        };
+        let args = vec![
+            Arg {
+                src: r2,
+                view: pick([0, 1, 2, 3]),
+            },
+            Arg {
+                src: r2,
+                view: pick([0, 1, 3, 2]),
+            },
+        ];
+        let y = g
+            .comp(&[2, 3], &[2, 2], args, Some(Monoid::sum()), |v| {
+                vec![v[0] * v[1]]
+            })
+            .unwrap();
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = (0..6)
+            .map(|p| {
+                let a = |c: usize| xv[4 * p + c] + 1.0;
+                (0..4).map(|kl| a(kl) * a(2 * (kl % 2) + kl / 2)).sum()
+            })
+            .collect();
+        check_chain(&g, y, &xv, &want, 1);
+    }
+
+    #[test]
+    fn split_reshape_over_a_reshaped_map_keeps_the_map() {
+        // y[p] = Σ_c r2[p, c] with r2 = [2, 3, 4] → [6, 4], which is not
+        // affine: the map at the base of the chain stays materialized
+        let (mut g, r2) = reshape_chain(&[6, 4]);
+        let args = vec![Arg {
+            src: r2,
+            view: View::identity(2, 2),
+        }];
+        let y = g
+            .comp(&[6], &[4], args, Some(Monoid::sum()), |v| vec![v[0]])
+            .unwrap();
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = (0..6)
+            .map(|p| (0..4).map(|c| xv[4 * p + c] + 1.0).sum())
+            .collect();
+        check_chain(&g, y, &xv, &want, 2);
+    }
+
+    #[test]
+    fn output_reshape_chain_over_a_map_keeps_the_map() {
+        let (g, r2) = reshape_chain(&[2, 3, 2, 2]);
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = xv.iter().map(|x| x + 1.0).collect();
+        check_chain(&g, r2, &xv, &want, 1);
     }
 
     #[test]
