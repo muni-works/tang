@@ -34,8 +34,8 @@ pub fn split_uint(u: u64) -> (u32, u64, u32) {
     (token, u & ((1u64 << extra) - 1), extra)
 }
 
-/// Extra-bit count and base value for `token`.
-fn token_base(token: u32) -> (u64, u32) {
+/// Base value and extra-bit count for `token`.
+pub fn token_base(token: u32) -> (u64, u32) {
     if token < 16 {
         return (token as u64, 0);
     }

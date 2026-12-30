@@ -83,6 +83,30 @@ pub struct Pool<B> {
     overrun: bool,
     /// Cached blocks unused this long are dropped (see [`crate::retention`]).
     ttl: Option<std::time::Duration>,
+    /// Lifetime counts, for telemetry.
+    counters: Counters,
+}
+
+/// What a pool has done since it was made: blocks handed out, cached blocks evicted to make
+/// room, device reallocations (`grows`), and how many of those were past the budget.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counters {
+    pub allocs: u64,
+    pub evictions: u64,
+    pub grows: u64,
+    pub overruns: u64,
+}
+
+impl std::ops::Sub for Counters {
+    type Output = Counters;
+    fn sub(self, o: Counters) -> Counters {
+        Counters {
+            allocs: self.allocs - o.allocs,
+            evictions: self.evictions - o.evictions,
+            grows: self.grows - o.grows,
+            overruns: self.overruns - o.overruns,
+        }
+    }
 }
 
 /// What a pool holds, in blocks.
@@ -114,6 +138,7 @@ impl<B> Pool<B> {
             max_blocks: max_blocks.max(1),
             overrun: false,
             ttl: crate::retention::ttl(),
+            counters: Counters::default(),
         }
     }
 
@@ -128,6 +153,10 @@ impl<B> Pool<B> {
 
     pub fn set_max_blocks(&mut self, n: usize) {
         self.max_blocks = n.max(1);
+    }
+
+    pub fn counters(&self) -> Counters {
+        self.counters
     }
 
     pub fn stats(&self) -> Stats {
@@ -298,7 +327,9 @@ impl<B> Pool<B> {
             if self.meta.len() < self.max_blocks {
                 let want = (self.meta.len() * 2).max(FIRST_BLOCKS).min(self.max_blocks);
                 self.grow(dev, want);
+                self.counters.grows += 1;
             } else if let Some(b) = self.lru_cached() {
+                self.counters.evictions += 1;
                 let m = &mut self.meta[b as usize];
                 if let Some(h) = m.hash.take() {
                     self.by_hash.remove(&h);
@@ -315,8 +346,11 @@ impl<B> Pool<B> {
                 }
                 let want = self.meta.len() + self.meta.len().div_ceil(4).max(1);
                 self.grow(dev, want);
+                self.counters.grows += 1;
+                self.counters.overruns += 1;
             }
         }
+        self.counters.allocs += 1;
         let b = self.free.pop().expect("a free block");
         self.meta[b as usize].refs = 1;
         self.touch(b);
@@ -690,7 +724,10 @@ mod tests {
         drop(a);
         drop(b);
         // Full and both cached: a new block evicts a's (older), b's stays findable.
+        let before = lock(&p).counters();
         let c = filled(&dev, &p, &toks(2 * BLOCK, 9));
+        let d = lock(&p).counters() - before;
+        assert_eq!((d.allocs, d.evictions, d.overruns), (2, 1, 0));
         assert!(lock(&p).find(ha, &t1).is_none());
         assert!(lock(&p).find(hb, &t2).is_some());
         assert_eq!(lock(&p).stats().capacity, 3);

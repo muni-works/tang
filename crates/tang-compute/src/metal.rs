@@ -85,6 +85,12 @@ pub struct MetalDevice {
     device: metal::Device,
     queue: CommandQueue,
     pipeline_cache: RefCell<HashMap<u64, ComputePipelineState>>,
+    /// Pipelines by `'static` source address and kernel name: a lookup that doesn't hash the
+    /// whole source on every dispatch.
+    static_pipelines: RefCell<HashMap<(usize, usize, u64), ComputePipelineState>>,
+    /// Read-only parameter blocks by content (every kernel takes them as `const`), so a dispatch
+    /// doesn't allocate a fresh Metal buffer for a handful of `u32`s.
+    params: RefCell<HashMap<Vec<u32>, metal::Buffer>>,
     /// Active command buffer — accumulates work, committed on `sync()`.
     active_cb: RefCell<Option<CommandBuffer>>,
     /// Open compute encoder on `active_cb`, reused across dispatches (dispatches in a serial
@@ -103,14 +109,45 @@ impl MetalDevice {
             device,
             queue,
             pipeline_cache: RefCell::new(HashMap::new()),
+            static_pipelines: RefCell::new(HashMap::new()),
+            params: RefCell::new(HashMap::new()),
             active_cb: RefCell::new(None),
             active_enc: RefCell::new(None),
             in_flight: RefCell::new(Vec::new()),
         })
     }
 
-    /// Get or compile a pipeline from MSL source.
-    fn get_pipeline(&self, source: &str, fn_name: &str) -> ComputePipelineState {
+    /// Get or compile a pipeline from `'static` MSL source (keyed by its address, so a hit
+    /// costs a hash of the kernel name only).
+    fn get_pipeline(&self, source: &'static str, fn_name: &str) -> ComputePipelineState {
+        let mut hasher = DefaultHasher::new();
+        fn_name.hash(&mut hasher);
+        let key = (source.as_ptr() as usize, source.len(), hasher.finish());
+        if let Some(p) = self.static_pipelines.borrow().get(&key) {
+            return p.clone();
+        }
+        let p = self.get_pipeline_dyn(source, fn_name);
+        self.static_pipelines.borrow_mut().insert(key, p.clone());
+        p
+    }
+
+    /// A read-only `u32` parameter block, shared between dispatches with the same contents.
+    fn params_u32(&self, data: &[u32]) -> metal::Buffer {
+        if let Some(b) = self.params.borrow().get(data) {
+            return b.clone();
+        }
+        let b = self.make_buffer_u32(data);
+        let mut cache = self.params.borrow_mut();
+        // Positions change every step: bound the cache rather than let it grow with them.
+        if cache.len() >= 1 << 14 {
+            cache.clear();
+        }
+        cache.insert(data.to_vec(), b.clone());
+        b
+    }
+
+    /// Get or compile a pipeline from MSL source built at run time (hashes the whole source).
+    fn get_pipeline_dyn(&self, source: &str, fn_name: &str) -> ComputePipelineState {
         let mut hasher = DefaultHasher::new();
         source.hash(&mut hasher);
         fn_name.hash(&mut hasher);
@@ -213,7 +250,7 @@ impl MetalDevice {
         }
         let pipeline = self.get_pipeline(reduce_msl::MODULATED_RMS_MSL, "rms_norm_modulation");
         let output = self.make_buffer_empty(rows * dim * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             rows as u32,
             dim as u32,
             offset as u32,
@@ -331,7 +368,7 @@ impl MetalDevice {
             return;
         }
         let pipeline = self.get_pipeline(llm_msl::COPY_MSL, kernel);
-        let params = self.make_buffer_u32(&[src_off as u32, dst_off as u32, n as u32]);
+        let params = self.params_u32(&[src_off as u32, dst_off as u32, n as u32]);
         self.dispatch(&pipeline, &[src, dst, &params], n as u64);
     }
 
@@ -380,7 +417,7 @@ impl MetalDevice {
             &padded
         };
         let out = self.make_buffer_empty(q_pad * width * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             cache_start as u32,
             q_len as u32,
             n_heads as u32,
@@ -449,7 +486,7 @@ impl MetalDevice {
         let want = SMALL_GEMM_GROUPS.div_ceil(col_groups);
         let per = steps.div_ceil(want.clamp(1, (steps / 8).max(1)));
         let splits = steps.div_ceil(per);
-        let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32, group, per as u32]);
+        let params = self.params_u32(&[m as u32, k as u32, n as u32, group, per as u32]);
         let partial = (splits > 1).then(|| self.make_buffer_empty(splits * m * n * 4));
         self.with_encoder(|enc| {
             enc.set_compute_pipeline_state(&pipeline);
@@ -513,7 +550,7 @@ impl MetalDevice {
         let want = MULTI_ATTN_GROUPS.div_ceil(n_kv * groups).max(1);
         let split_len = span.div_ceil(want).max(2 * tile).next_multiple_of(tile);
         let n_splits = span.div_ceil(split_len);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             cache_start as u32,
             q_len as u32,
             n_heads as u32,
@@ -562,6 +599,157 @@ impl MetalDevice {
         }
     }
 
+    /// Batched one-token decode attention ([`ComputeDevice::attention_paged_rows`]) in three
+    /// dispatches for all rows, instead of about five per row. Each row runs the same kernel
+    /// bodies with the same parameters (splits included) that `attention_prep_paged` then
+    /// `flash_multi` would give it alone, so its numbers are unchanged. `None`: shapes the
+    /// per-row path doesn't send through those kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn paged_rows_batched(
+        &self,
+        qkv: &MetalBuffer,
+        q_norm: Option<&MetalBuffer>,
+        k_norm: Option<&MetalBuffer>,
+        cos: &MetalBuffer,
+        sin: &MetalBuffer,
+        k_pool: &MetalBuffer,
+        v_pool: &MetalBuffer,
+        rows: &crate::PagedRows<MetalBuffer>,
+        (nh, nkv, hd): (usize, usize, usize),
+        eps: f32,
+        query_scale: f32,
+    ) -> Option<MetalBuffer> {
+        let n = rows.pos.len();
+        if n == 0
+            || query_scale != 1.0
+            || hd % 64 != 0
+            || hd > 256
+            || nh % nkv != 0
+            || !multi_attn(k_pool, 1, nh, nkv, hd)
+        {
+            return None;
+        }
+        let shift = rows.pages[0].shift();
+        if rows.pages.iter().any(|p| p.shift() != shift) {
+            return None;
+        }
+        // Prologue: q out, k and v into each row's cache.
+        let q = self.make_buffer_empty(n * nh * hd * 4);
+        let pp = self.params_u32(&[
+            1,
+            nh as u32,
+            nkv as u32,
+            hd as u32,
+            0,
+            eps.to_bits(),
+            q_norm.is_some() as u32,
+            k_norm.is_some() as u32,
+            shift,
+        ]);
+        let prep = self.get_pipeline(
+            Self::kv_src(llm_msl::ATTN_PREP_MSL, k_pool, v_pool),
+            "attention_prep_rows",
+        );
+        // Split-KV attention, each row's splits as `flash_multi` sizes them for q_len 1.
+        let gqa_rows = nh / nkv;
+        let (name, r, tile, threads) = match (hd <= 128, gqa_rows) {
+            (false, _) => ("attn_multi_rows_d256", 8, 16, 128),
+            (true, ..=4) => ("attn_multi_rows_r4", 4, 32, 128),
+            (true, ..=8) => ("attn_multi_rows_r8", 8, 32, 256),
+            (true, ..=16) => ("attn_multi_rows_r16", 16, 32, 256),
+            _ => ("attn_multi_rows_r32", 32, 16, 256),
+        };
+        let groups = gqa_rows.div_ceil(r);
+        let want = MULTI_ATTN_GROUPS.div_ceil(nkv * groups).max(1);
+        let mut pr = Vec::with_capacity(n * 13);
+        let (mut off, mut max_splits) = (0usize, 0usize);
+        for &pos in rows.pos {
+            let span = pos + 1;
+            let split_len = span.div_ceil(want).max(2 * tile).next_multiple_of(tile);
+            let n_splits = span.div_ceil(split_len);
+            pr.extend_from_slice(&[
+                pos as u32,
+                1,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                n_splits as u32,
+                split_len as u32,
+                0,
+                0,
+                0,
+                shift,
+                off as u32,
+                groups as u32,
+            ]);
+            off += nh * n_splits * (hd + 2);
+            max_splits = max_splits.max(n_splits);
+        }
+        let pr = self.params_u32(&pr);
+        let partial = self.make_buffer_empty(off * 4);
+        let out = self.make_buffer_empty(n * nh * hd * 4);
+        let p1 = self.get_pipeline(Self::kv_src(llm_msl::FLASH_MULTI_MSL, k_pool, v_pool), name);
+        let p2 = self.get_pipeline(
+            llm_msl::kv_source(llm_msl::FLASH_DECODE_MSL, false),
+            "attn_combine_rows",
+        );
+        let (qn, kn) = (q_norm.unwrap_or(qkv), k_norm.unwrap_or(qkv));
+        self.with_encoder(|enc| {
+            enc.set_compute_pipeline_state(&prep);
+            let bufs = [
+                &qkv.buffer,
+                &qn.buffer,
+                &kn.buffer,
+                &cos.buffer,
+                &sin.buffer,
+                &q,
+                &k_pool.buffer,
+                &v_pool.buffer,
+                &pp,
+                &rows.tables.buffer,
+                &rows.offsets.buffer,
+                &rows.positions.buffer,
+            ];
+            for (i, b) in bufs.iter().enumerate() {
+                enc.set_buffer(i as u64, Some(b), 0);
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new((nh + 2 * nkv) as u64, n as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+            enc.set_compute_pipeline_state(&p1);
+            let bufs = [
+                &q,
+                &k_pool.buffer,
+                &v_pool.buffer,
+                &partial,
+                &pr,
+                &rows.tables.buffer,
+                &rows.offsets.buffer,
+            ];
+            for (i, b) in bufs.iter().enumerate() {
+                enc.set_buffer(i as u64, Some(b), 0);
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new(nkv as u64, max_splits as u64, (groups * n) as u64),
+                MTLSize::new(threads, 1, 1),
+            );
+            enc.set_compute_pipeline_state(&p2);
+            for (i, b) in [&partial, &out, &pr].iter().enumerate() {
+                enc.set_buffer(i as u64, Some(b), 0);
+            }
+            enc.dispatch_thread_groups(
+                MTLSize::new(nh as u64, n as u64, 1),
+                MTLSize::new(32, 1, 1),
+            );
+        });
+        Some(MetalBuffer {
+            buffer: out,
+            len: n * nh * hd,
+            kind: Kind::F32,
+        })
+    }
+
     /// Split-KV attention (`llm_msl::FLASH_DECODE_MSL`). Decode splits the keys across up to 32
     /// threadgroups per head; prefill already has a threadgroup per (query, head).
     #[allow(clippy::too_many_arguments)]
@@ -599,7 +787,7 @@ impl MetalDevice {
         } else {
             longest
         };
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             cache_start as u32,
             q_len as u32,
             n_heads as u32,
@@ -675,7 +863,7 @@ impl MetalDevice {
             "attention_prep",
         );
         let q = self.make_buffer_empty(seq * nh * hd * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             seq as u32,
             nh as u32,
             nkv as u32,
@@ -722,7 +910,7 @@ impl MetalDevice {
     fn binary(&self, a: &MetalBuffer, b: &MetalBuffer, numel: usize, kernel: &str) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::ELEMENTWISE_MSL, kernel);
         let out = self.make_buffer_empty(numel * 4);
-        let params = self.make_buffer_u32(&[numel as u32]);
+        let params = self.params_u32(&[numel as u32]);
         self.dispatch(
             &pipeline,
             &[&a.buffer, &b.buffer, &out, &params],
@@ -763,6 +951,52 @@ fn multi_attn(k: &MetalBuffer, q_len: usize, n_heads: usize, n_kv: usize, d: usi
 }
 
 impl ComputeDevice for MetalDevice {
+    #[allow(clippy::too_many_arguments)]
+    fn attention_paged_rows(
+        &self,
+        qkv: &MetalBuffer,
+        q_norm: Option<&MetalBuffer>,
+        k_norm: Option<&MetalBuffer>,
+        cos: &MetalBuffer,
+        sin: &MetalBuffer,
+        k_pool: &mut MetalBuffer,
+        v_pool: &mut MetalBuffer,
+        rows: &crate::PagedRows<MetalBuffer>,
+        shape: (usize, usize, usize),
+        eps: f32,
+        query_scale: f32,
+    ) -> MetalBuffer {
+        if let Some(out) = self.paged_rows_batched(
+            qkv,
+            q_norm,
+            k_norm,
+            cos,
+            sin,
+            k_pool,
+            v_pool,
+            rows,
+            shape,
+            eps,
+            query_scale,
+        ) {
+            return out;
+        }
+        crate::device::attention_paged_rows_default(
+            self,
+            qkv,
+            q_norm,
+            k_norm,
+            cos,
+            sin,
+            k_pool,
+            v_pool,
+            rows,
+            shape,
+            eps,
+            query_scale,
+        )
+    }
+
     fn bf16_storage_bytes(&self) -> usize {
         2
     }
@@ -1009,7 +1243,7 @@ impl ComputeDevice for MetalDevice {
             f(&vars)
         });
         let kernel = graph.to_kernel(&[output], n_inputs, Dialect::Msl);
-        let pipeline = self.get_pipeline(&kernel.source, kernel.entry_point);
+        let pipeline = self.get_pipeline_dyn(&kernel.source, kernel.entry_point);
 
         // Sync before reading input buffers that may have pending GPU writes
         self.sync();
@@ -1048,7 +1282,7 @@ impl ComputeDevice for MetalDevice {
         n: usize,
     ) -> MetalBuffer {
         let output_buf = self.make_buffer_empty(m * n * 4);
-        let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+        let params = self.params_u32(&[m as u32, k as u32, n as u32]);
 
         if m.is_multiple_of(32) && n.is_multiple_of(32) && k.is_multiple_of(8) && m >= 32 && n >= 32
         {
@@ -1097,7 +1331,7 @@ impl ComputeDevice for MetalDevice {
         {
             let pipeline = self.get_pipeline(matmul_msl::MATMUL_BT_MSL, "matmul_bt");
             let output_buf = self.make_buffer_empty(m * n * 4);
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             let tg_x = (n / 32) as u64;
             let tg_y = (m / 32) as u64;
             self.with_encoder(|enc| {
@@ -1131,7 +1365,7 @@ impl ComputeDevice for MetalDevice {
         {
             let pipeline = self.get_pipeline(matmul_msl::MATMUL_AT_MSL, "matmul_at");
             let output_buf = self.make_buffer_empty(m * n * 4);
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             let tg_x = (n / 32) as u64;
             let tg_y = (m / 32) as u64;
             self.with_encoder(|enc| {
@@ -1165,7 +1399,7 @@ impl ComputeDevice for MetalDevice {
         if m.is_multiple_of(32) && n.is_multiple_of(32) && k.is_multiple_of(8) && m >= 32 && n >= 32
         {
             let pipeline = self.get_pipeline(matmul_msl::MATMUL_ACC_MSL, "matmul_acc");
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             let tg_x = (n / 32) as u64;
             let tg_y = (m / 32) as u64;
             self.with_encoder(|enc| {
@@ -1194,7 +1428,7 @@ impl ComputeDevice for MetalDevice {
         if m.is_multiple_of(32) && n.is_multiple_of(32) && k.is_multiple_of(8) && m >= 32 && n >= 32
         {
             let pipeline = self.get_pipeline(matmul_msl::MATMUL_ACC_AT_MSL, "matmul_acc_at");
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             let tg_x = (n / 32) as u64;
             let tg_y = (m / 32) as u64;
             self.with_encoder(|enc| {
@@ -1214,7 +1448,7 @@ impl ComputeDevice for MetalDevice {
     fn softmax(&self, data: &MetalBuffer, n_rows: usize, row_len: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(reduce_msl::SOFTMAX_MSL, "softmax");
         let output_buf = self.make_buffer_empty(data.len * 4);
-        let params = self.make_buffer_u32(&[n_rows as u32, row_len as u32]);
+        let params = self.params_u32(&[n_rows as u32, row_len as u32]);
         let tg_size = std::cmp::min(row_len as u64, 256).next_power_of_two();
 
         self.with_encoder(|enc| {
@@ -1245,7 +1479,7 @@ impl ComputeDevice for MetalDevice {
     ) -> MetalBuffer {
         let pipeline = self.get_pipeline(reduce_msl::RMS_NORM_MSL, "rms_norm");
         let output_buf = self.make_buffer_empty(data.len * 4);
-        let params = self.make_buffer_u32(&[n_groups as u32, dim as u32, eps.to_bits()]);
+        let params = self.params_u32(&[n_groups as u32, dim as u32, eps.to_bits()]);
         let tg_size = std::cmp::min(dim as u64, 256).next_power_of_two();
 
         self.with_encoder(|enc| {
@@ -1277,7 +1511,7 @@ impl ComputeDevice for MetalDevice {
         if let Kind::Q4 { group } = weight.kind {
             let pipeline = self.get_pipeline(llm_msl::Q4_MSL, "embedding_q4");
             let out = self.make_buffer_empty(seq_len * dim * 4);
-            let params = self.make_buffer_u32(&[seq_len as u32, dim as u32, group]);
+            let params = self.params_u32(&[seq_len as u32, dim as u32, group]);
             let (so, bo) = weight.q4_offsets(group as usize);
             let total = (seq_len * dim) as u64;
             self.with_encoder(|enc| {
@@ -1302,7 +1536,7 @@ impl ComputeDevice for MetalDevice {
         if weight.kind == Kind::Bf16 {
             let pipeline = self.get_pipeline(llm_msl::BF16_MSL, "embedding_bf16");
             let out = self.make_buffer_empty(seq_len * dim * 4);
-            let params = self.make_buffer_u32(&[seq_len as u32, dim as u32]);
+            let params = self.params_u32(&[seq_len as u32, dim as u32]);
             self.dispatch(
                 &pipeline,
                 &[&weight.buffer, &ids.buffer, &out, &params],
@@ -1338,7 +1572,7 @@ kernel void embedding(
 "#;
         let pipeline = self.get_pipeline(src, "embedding");
         let output_buf = self.make_buffer_empty(seq_len * dim * 4);
-        let params = self.make_buffer_u32(&[seq_len as u32, dim as u32]);
+        let params = self.params_u32(&[seq_len as u32, dim as u32]);
 
         self.dispatch(
             &pipeline,
@@ -1377,7 +1611,7 @@ kernel void embedding(
         let pipeline = self.get_pipeline(attention_msl::CAUSAL_ATTENTION_MSL, "causal_attention");
         let total_dim = n_heads * head_dim;
         let output_buf = self.make_buffer_empty(seq_len * total_dim * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             seq_len as u32,
             n_heads as u32,
             n_kv_heads as u32,
@@ -1479,7 +1713,7 @@ kernel void embedding(
             let pipeline = self.get_pipeline(attention_msl::KV_ATTENTION_MSL, "kv_attention");
             let total_len = cache_start + 1;
             let output_buf = self.make_buffer_empty(total_dim * 4);
-            let params = self.make_buffer_u32(&[
+            let params = self.params_u32(&[
                 total_len as u32,
                 n_heads as u32,
                 n_kv_heads as u32,
@@ -1510,7 +1744,7 @@ kernel void embedding(
                 "kv_attention_prefill",
             );
             let output_buf = self.make_buffer_empty(q_len * total_dim * 4);
-            let params = self.make_buffer_u32(&[
+            let params = self.params_u32(&[
                 cache_start as u32,
                 q_len as u32,
                 n_heads as u32,
@@ -1542,7 +1776,7 @@ kernel void embedding(
     fn transpose_2d(&self, buf: &MetalBuffer, rows: usize, cols: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(backward_msl::TRANSPOSE_2D_MSL, "transpose_2d");
         let output_buf = self.make_buffer_empty(rows * cols * 4);
-        let params = self.make_buffer_u32(&[rows as u32, cols as u32]);
+        let params = self.params_u32(&[rows as u32, cols as u32]);
 
         self.dispatch_2d(
             &pipeline,
@@ -1567,7 +1801,7 @@ kernel void embedding(
     ) -> MetalBuffer {
         let pipeline = self.get_pipeline(backward_msl::SOFTMAX_BACKWARD_MSL, "softmax_backward");
         let output_buf = self.make_buffer_empty(n_rows * row_len * 4);
-        let params = self.make_buffer_u32(&[n_rows as u32, row_len as u32]);
+        let params = self.params_u32(&[n_rows as u32, row_len as u32]);
         let tg_size = std::cmp::min(row_len as u64, 256).next_power_of_two();
 
         self.with_encoder(|enc| {
@@ -1601,7 +1835,7 @@ kernel void embedding(
         let pipeline = self.get_pipeline(backward_msl::RMS_NORM_BACKWARD_MSL, "rms_norm_backward");
         let grad_input_raw = self.make_buffer_empty(n_groups * dim * 4);
         let grad_weight_raw = self.make_buffer(&vec![0.0f32; dim]);
-        let params = self.make_buffer_u32(&[n_groups as u32, dim as u32, eps.to_bits()]);
+        let params = self.params_u32(&[n_groups as u32, dim as u32, eps.to_bits()]);
         let tg_size = std::cmp::min(dim as u64, 256).next_power_of_two();
 
         self.with_encoder(|enc| {
@@ -1644,7 +1878,7 @@ kernel void embedding(
             self.get_pipeline(backward_msl::EMBEDDING_BACKWARD_MSL, "embedding_backward");
         // Zero-init for atomic accumulation
         let grad_weight_raw = self.make_buffer(&vec![0.0f32; vocab_size * dim]);
-        let params = self.make_buffer_u32(&[vocab_size as u32, seq_len as u32, dim as u32]);
+        let params = self.params_u32(&[vocab_size as u32, seq_len as u32, dim as u32]);
 
         self.dispatch(
             &pipeline,
@@ -1685,7 +1919,7 @@ kernel void embedding(
         let grad_q_raw = self.make_buffer_empty(seq_len * total_dim * 4);
         let grad_k_raw = self.make_buffer(&vec![0.0f32; seq_len * kv_dim]);
         let grad_v_raw = self.make_buffer(&vec![0.0f32; seq_len * kv_dim]);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             seq_len as u32,
             n_heads as u32,
             n_kv_heads as u32,
@@ -1744,7 +1978,7 @@ kernel void embedding(
         let pipeline = self.get_pipeline(backward_msl::CROSS_ENTROPY_MSL, "cross_entropy_fwd_bwd");
         let grad_buf = self.make_buffer_empty(n_positions * vocab_size * 4);
         let loss_raw = self.make_buffer(&[0.0f32]);
-        let params = self.make_buffer_u32(&[n_positions as u32, vocab_size as u32, pad_id, count]);
+        let params = self.params_u32(&[n_positions as u32, vocab_size as u32, pad_id, count]);
         let tg_size = std::cmp::min(vocab_size as u64, 256).next_power_of_two();
 
         self.with_encoder(|enc| {
@@ -2030,7 +2264,7 @@ kernel void embedding(
         assert_eq!(scale.kind, Kind::F32);
         let pipeline = self.get_pipeline(reduce_msl::CHANNEL_MODULATION_MSL, "channel_modulation");
         let out = self.make_buffer_empty(rows * dim * 4);
-        let params = self.make_buffer_u32(&[(rows * dim) as u32, dim as u32, offset as u32]);
+        let params = self.params_u32(&[(rows * dim) as u32, dim as u32, offset as u32]);
         self.dispatch(
             &pipeline,
             &[&data.buffer, &scale.buffer, &out, &params],
@@ -2082,7 +2316,7 @@ kernel void embedding(
         let pipeline = self.get_pipeline(llm_msl::FUSED_MSL, "layer_norm");
         let out = self.make_buffer_empty(rows * dim * 4);
         let eps = self.make_buffer(&[eps]);
-        let params = self.make_buffer_u32(&[rows as u32, dim as u32]);
+        let params = self.params_u32(&[rows as u32, dim as u32]);
         self.dispatch_groups(
             &pipeline,
             &[&x.buffer, &w.buffer, &b.buffer, &out, &eps, &params],
@@ -2118,7 +2352,7 @@ kernel void embedding(
         }
         let pipeline = self.get_pipeline(matmul_msl::CONV2D_MSL, "conv2d_nchw");
         let out = self.make_buffer_empty(output * h * w * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             input as u32,
             output as u32,
             h as u32,
@@ -2157,7 +2391,7 @@ kernel void embedding(
         }
         let pipeline = self.get_pipeline(reduce_msl::VAE_MSL, "group_norm_affine");
         let out = self.make_buffer_empty(x.len() * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             channels as u32,
             spatial as u32,
             groups as u32,
@@ -2188,7 +2422,7 @@ kernel void embedding(
         assert_eq!(x.kind, Kind::F32);
         let pipeline = self.get_pipeline(reduce_msl::VAE_MSL, "upsample_nearest_2x");
         let out = self.make_buffer_empty(x.len() * 16);
-        let params = self.make_buffer_u32(&[channels as u32, h as u32, w as u32]);
+        let params = self.params_u32(&[channels as u32, h as u32, w as u32]);
         self.dispatch(&pipeline, &[&x.buffer, &out, &params], (x.len() * 4) as u64);
         MetalBuffer {
             buffer: out,
@@ -2200,7 +2434,7 @@ kernel void embedding(
     fn gelu_tanh(&self, x: &MetalBuffer, n: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::FUSED_MSL, "gelu_tanh");
         let out = self.make_buffer_empty(n * 4);
-        let params = self.make_buffer_u32(&[n as u32]);
+        let params = self.params_u32(&[n as u32]);
         self.dispatch(&pipeline, &[&x.buffer, &out, &params], n as u64);
         MetalBuffer {
             buffer: out,
@@ -2212,7 +2446,7 @@ kernel void embedding(
     fn gelu_erf(&self, x: &MetalBuffer, n: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::FUSED_MSL, "gelu_erf");
         let out = self.make_buffer_empty(n * 4);
-        let params = self.make_buffer_u32(&[n as u32]);
+        let params = self.params_u32(&[n as u32]);
         self.dispatch(&pipeline, &[&x.buffer, &out, &params], n as u64);
         MetalBuffer {
             buffer: out,
@@ -2224,7 +2458,7 @@ kernel void embedding(
     fn geglu_split(&self, gu: &MetalBuffer, rows: usize, ff: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::FUSED_MSL, "geglu_split");
         let out = self.make_buffer_empty(rows * ff * 4);
-        let params = self.make_buffer_u32(&[rows as u32, ff as u32]);
+        let params = self.params_u32(&[rows as u32, ff as u32]);
         self.dispatch(&pipeline, &[&gu.buffer, &out, &params], (rows * ff) as u64);
         MetalBuffer {
             buffer: out,
@@ -2236,7 +2470,7 @@ kernel void embedding(
     fn swiglu_split(&self, gu: &MetalBuffer, rows: usize, ff: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::FUSED_MSL, "swiglu_split");
         let out = self.make_buffer_empty(rows * ff * 4);
-        let params = self.make_buffer_u32(&[rows as u32, ff as u32]);
+        let params = self.params_u32(&[rows as u32, ff as u32]);
         self.dispatch(&pipeline, &[&gu.buffer, &out, &params], (rows * ff) as u64);
         MetalBuffer {
             buffer: out,
@@ -2300,7 +2534,7 @@ kernel void bias_add(
 "#;
         let pipeline = self.get_pipeline(src, "bias_add");
         let output_buf = self.make_buffer_empty(numel * 4);
-        let params = self.make_buffer_u32(&[numel as u32, dim as u32]);
+        let params = self.params_u32(&[numel as u32, dim as u32]);
 
         self.dispatch(
             &pipeline,
@@ -2317,7 +2551,7 @@ kernel void bias_add(
 
     fn add_assign(&self, dst: &mut MetalBuffer, src: &MetalBuffer) {
         let pipeline = self.get_pipeline(adamw_msl::ADD_ASSIGN_MSL, "add_assign");
-        let params = self.make_buffer_u32(&[dst.len as u32]);
+        let params = self.params_u32(&[dst.len as u32]);
         self.dispatch(
             &pipeline,
             &[&dst.buffer, &src.buffer, &params],
@@ -2339,7 +2573,7 @@ kernel void bias_add(
 
     fn reduce_sum_sq_accumulate(&self, src: &MetalBuffer, acc: &mut MetalBuffer) {
         let pipeline = self.get_pipeline(adamw_msl::REDUCE_SUM_SQ_MSL, "reduce_sum_sq");
-        let params = self.make_buffer_u32(&[src.len as u32]);
+        let params = self.params_u32(&[src.len as u32]);
         // Each thread handles 4 elements
         let threads = src.len.div_ceil(4) as u64;
         self.dispatch(&pipeline, &[&src.buffer, &acc.buffer, &params], threads);
@@ -2348,7 +2582,7 @@ kernel void bias_add(
     fn scale_buffer(&self, buf: &mut MetalBuffer, scale: f32) {
         let pipeline = self.get_pipeline(adamw_msl::SCALE_BUFFER_MSL, "scale_buffer");
         let scale_buf = self.make_buffer(&[scale]);
-        let params = self.make_buffer_u32(&[buf.len as u32]);
+        let params = self.params_u32(&[buf.len as u32]);
         self.dispatch(
             &pipeline,
             &[&buf.buffer, &scale_buf, &params],
@@ -2376,7 +2610,7 @@ kernel void bias_add(
                 // A few rows (a verify forward): the matrix units, weights streamed once.
                 let pipeline = self.get_pipeline(llm_msl::Q4_MSL, "qmv_mma");
                 let (so, bo) = w.q4_offsets(group as usize);
-                let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32, group]);
+                let params = self.params_u32(&[m as u32, k as u32, n as u32, group]);
                 self.with_encoder(|enc| {
                     enc.set_compute_pipeline_state(&pipeline);
                     enc.set_buffer(0, Some(&x.buffer), 0);
@@ -2400,7 +2634,7 @@ kernel void bias_add(
                 // Two or three rows: each weight unpacked once and applied to every row.
                 let pipeline = self.get_pipeline(llm_msl::Q4_MSL, &format!("gemv_q4_m{m}"));
                 let (so, bo) = w.q4_offsets(group as usize);
-                let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32, group]);
+                let params = self.params_u32(&[m as u32, k as u32, n as u32, group]);
                 self.with_encoder(|enc| {
                     enc.set_compute_pipeline_state(&pipeline);
                     enc.set_buffer(0, Some(&x.buffer), 0);
@@ -2424,7 +2658,7 @@ kernel void bias_add(
                 // A few rows: the GEMV that unpacks each weight once for all of them.
                 let pipeline = self.get_pipeline(llm_msl::Q4_MSL, "gemv_q4_rows");
                 let (so, bo) = w.q4_offsets(group as usize);
-                let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32, group]);
+                let params = self.params_u32(&[m as u32, k as u32, n as u32, group]);
                 self.with_encoder(|enc| {
                     enc.set_compute_pipeline_state(&pipeline);
                     enc.set_buffer(0, Some(&x.buffer), 0);
@@ -2447,7 +2681,7 @@ kernel void bias_add(
             if (2..=SMALL_GEMM_ROWS).contains(&m) && k.is_multiple_of(32) {
                 return self.gemm_small(x, w, m, k, n);
             }
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32, group]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32, group]);
             let (so, bo) = w.q4_offsets(group as usize);
             let (name, groups, threads) = if m <= 8 {
                 ("gemv_q4", (n.div_ceil(8), 1), 64)
@@ -2479,7 +2713,7 @@ kernel void bias_add(
         }
         if w.kind == Kind::Bf16 {
             let out = self.make_buffer_empty(m * n * 4);
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             let bufs = [&x.buffer, &w.buffer, &out, &params];
             if m <= 8 {
                 let pipeline = self.get_pipeline(llm_msl::BF16_MSL, "gemv_bt_bf16");
@@ -2497,7 +2731,7 @@ kernel void bias_add(
         if m <= 8 {
             let pipeline = self.get_pipeline(llm_msl::GEMV_BT_MSL, "gemv_bt");
             let out = self.make_buffer_empty(m * n * 4);
-            let params = self.make_buffer_u32(&[m as u32, k as u32, n as u32]);
+            let params = self.params_u32(&[m as u32, k as u32, n as u32]);
             self.with_encoder(|enc| {
                 enc.set_compute_pipeline_state(&pipeline);
                 enc.set_buffer(0, Some(&x.buffer), 0);
@@ -2536,7 +2770,7 @@ kernel void bias_add(
     fn silu_buf(&self, input: &MetalBuffer, numel: usize) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::ELEMENTWISE_MSL, "silu_f32");
         let out = self.make_buffer_empty(numel * 4);
-        let params = self.make_buffer_u32(&[numel as u32]);
+        let params = self.params_u32(&[numel as u32]);
         self.dispatch(&pipeline, &[&input.buffer, &out, &params], numel as u64);
         MetalBuffer {
             buffer: out,
@@ -2561,7 +2795,7 @@ kernel void bias_add(
     ) -> MetalBuffer {
         let pipeline = self.get_pipeline(llm_msl::ROPE_HALF_MSL, "rope_half");
         let out = self.make_buffer_empty(input.len * 4);
-        let params = self.make_buffer_u32(&[
+        let params = self.params_u32(&[
             seq_len as u32,
             n_heads as u32,
             head_dim as u32,

@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! coder_derived <file.gguf> --ids-file F [-n 64] [--ctx 4096] [--top K] [--logprobs OUT.jsonl]
-//!               [--out IDS] [--bench L1,L2,…]
+//!               [--out IDS] [--bench L1,L2,…] [--chunk K [--group N]]
 //! ```
 //!
 //! The prompt runs through decode steps (one token a step), then `-n`
@@ -21,25 +21,14 @@
 use std::path::Path;
 use std::time::Instant;
 
-use tang_bench::ir_coder_prefill::{derived_step, derived_step_rows, prefill_graph};
+use tang_bench::ir_coder_prefill::{
+    derived_step, derived_step_batched_k, derived_step_rows, prefill_graph,
+};
 use tang_bench::ir_coder_real::*;
 use tang_bench::qwen_session::{runtime, slot_plan};
 use tang_compile::tensor::step::StepInput;
 use tang_gpu::program::Program;
-use tang_llm::gguf::{GgmlType, Gguf};
-
-fn words_of_bytes(b: &[u8]) -> Vec<f32> {
-    let mut w: Vec<f32> = b
-        .chunks(4)
-        .map(|c| {
-            let mut a = [0u8; 4];
-            a[..c.len()].copy_from_slice(c);
-            f32::from_le_bytes(a)
-        })
-        .collect();
-    w.shrink_to_fit();
-    w
-}
+use tang_llm::gguf::Gguf;
 
 macro_rules! profile {
     ($prog:expr, $rt:expr, $kinfo:expr) => {{
@@ -121,7 +110,12 @@ fn main() {
     let pg = prefill_graph(&dims);
     let tys = bind(&pg, &g).unwrap();
     // a prefill chunk needs only its last row's logits (all rows for --check)
-    let st = if chunk > 1 && opt("--check").is_none() {
+    // --batch B (with --chunk K): packed prefill, B prompts (the ids file
+    // rotated by b·997 tokens for prompt b) appending K tokens each per step
+    let batch: usize = opt("--batch").map_or(1, |v| v.parse().unwrap());
+    let st = if batch > 1 {
+        derived_step_batched_k(&pg, chunk, ctx, tang_compile::tensor::step::Rows::Last).unwrap()
+    } else if chunk > 1 && opt("--check").is_none() {
         derived_step_rows(&pg, chunk, ctx, tang_compile::tensor::step::Rows::Last).unwrap()
     } else {
         derived_step(&pg, chunk, ctx).unwrap()
@@ -130,7 +124,20 @@ fn main() {
     let rt = runtime();
     let tuned = tang_compile::tensor::tune::load_for_gpu(rt.name());
     eprintln!("runtime: {}; tuning cache: {tuned} entries", rt.name());
-    let low = lower_real_step(&pg, &st, &tys);
+    // --group N: routed experts sorted by expert over the chunk's
+    // (token, slot) positions once there are N of them (one weight read
+    // per expert run: the grouped expert GEMM of layer-wise prefill)
+    let group: usize = opt("--group").map_or(0, |v| v.parse().unwrap());
+    let low = lower_real_step_with(
+        &pg,
+        &st,
+        &tys,
+        &RealOpts {
+            group,
+            batch: (batch > 1).then_some(batch),
+            ..Default::default()
+        },
+    );
     let native = low.program.native.iter().filter(|n| **n).count();
     eprintln!(
         "derived step: {} kernels ({native} native, {} int8 GEMVs), {} caches; f32 uploads {:?}; built in {:.1}s",
@@ -191,10 +198,7 @@ fn main() {
     for (k, si) in st.inputs.iter().enumerate() {
         let StepInput::Same(i) = *si else { continue };
         let t = g.info(&pg.inputs[i].name).unwrap();
-        let words = match (storage[k], t.ty) {
-            (Some(_), _) | (None, GgmlType::F32) => words_of_bytes(g.bytes(t)),
-            (None, _) => g.dequantize(t).unwrap(),
-        };
+        let words = tang_bench::ir_coder_real::encode(&g, t, storage[k]).unwrap();
         bytes_up += words.len() * 4;
         prog.write(&rt, prog.input(k), &words);
     }
@@ -247,6 +251,44 @@ fn main() {
             .map(|i| (i, l[i] as f64 - m - z.ln()))
             .collect()
     };
+    if batch > 1 {
+        let n = ids.len() / chunk * chunk;
+        let prompts: Vec<Vec<f32>> = (0..batch)
+            .map(|b| {
+                (0..n)
+                    .map(|i| ids[(i + b * 997) % ids.len()] as f32)
+                    .collect()
+            })
+            .collect();
+        let t = Instant::now();
+        for c in 0..n / chunk {
+            prog.write(&rt, prog.input(pos_in), &vec![(c * chunk) as f32; batch]);
+            let toks: Vec<f32> = prompts
+                .iter()
+                .flat_map(|p| p[c * chunk..(c + 1) * chunk].to_vec())
+                .collect();
+            prog.write(&rt, prog.input(tok_in), &toks);
+            prog.run(&rt);
+            for &(k, upd) in &swaps {
+                prog.copy(&rt, prog.input(k), &prog, upd);
+            }
+        }
+        let l = prog.read(&rt, outs[0]);
+        let s = t.elapsed().as_secs_f64();
+        for b in 0..batch {
+            let row = &l[l.len() / batch * (b + 1) - vocab..l.len() / batch * (b + 1)];
+            println!("prompt {b} last row top: {:?}", logprobs(row));
+        }
+        println!(
+            "packed prefill: {batch} prompts x {n} tokens in chunks of {chunk}: {:.1} ms = {:.1} tok/s",
+            s * 1e3,
+            (batch * n) as f64 / s
+        );
+        if args.iter().any(|a| a == "--profile") {
+            profile!(prog, rt, kinfo);
+        }
+        return;
+    }
     if chunk > 1 {
         let n = ids.len() / chunk * chunk;
         let toks: Vec<f32> = ids[..n].iter().map(|&t| t as f32).collect();

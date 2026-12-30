@@ -82,6 +82,10 @@ required-features = ["metal"]
 name = "bench_batch"
 
 [[example]]
+name = "embed_bench"
+required-features = ["cuda"]
+
+[[example]]
 name = "coder_moe_hand"
 required-features = ["cuda"]
 

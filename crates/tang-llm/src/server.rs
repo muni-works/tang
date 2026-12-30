@@ -7,7 +7,8 @@
 //! measured rates, queue and KV blocks; `POST /models/load` and `/models/unload` swap the model
 //! (one per process), loading only into free memory. Requests carry `x-frog-priority:
 //! interactive | background`: interactive ones run first, and a background prefill gives way
-//! between chunks when an interactive request is waiting (see [`crate::queue`]).
+//! between chunks when an interactive request is waiting (see [`crate::queue`]). A
+//! `/v1/prefill` without the header is background: a warm-up is a head start nobody waits on.
 //!
 //! The model lives on one worker thread (GPU state isn't shareable); requests queue for it.
 //! Flash GGUF serving uses the same queue and HTTP routes, with prompt rendering on the
@@ -34,7 +35,7 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tang_compute::ComputeDevice;
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -70,6 +71,30 @@ enum Job {
     Unload {
         reply: oneshot::Sender<Reply>,
     },
+    /// `POST /v1/embeddings`: unit vectors for `inputs`, the tokens they took, and the model.
+    Embed {
+        inputs: Vec<String>,
+        dims: Option<usize>,
+        reply: EmbedReply,
+        /// Its OpenTelemetry trace (empty unless the `otel` feature exports).
+        trace: Trace,
+    },
+}
+
+/// Where an embeddings job's vectors, token count and model name go.
+type EmbedReply = oneshot::Sender<Result<(Vec<Vec<f32>>, usize, String), String>>;
+
+/// How long the worker waits for more embeddings requests to merge with the ones queued
+/// (`TANG_EMBED_GATHER_MS`, default 0: only what's already waiting).
+fn embed_gather() -> Duration {
+    static G: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let ms = std::env::var("TANG_EMBED_GATHER_MS")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        Duration::from_secs_f64(ms.max(0.0) / 1e3)
+    })
 }
 
 /// A request's first run, when it gave way part way through its prefill.
@@ -94,6 +119,8 @@ struct Node {
     identity: Arc<crate::auth::Identity>,
     /// The host name.
     name: String,
+    /// A model downloading onto this node (`POST /models/pull`).
+    pull: Arc<crate::pull::Puller>,
 }
 
 #[derive(Default)]
@@ -178,6 +205,29 @@ pub trait Backend {
         on: &mut dyn FnMut(Piece) -> bool,
     ) -> anyhow::Result<(Finish, Usage)>;
     fn context_window(&self) -> usize;
+    /// Embed `inputs` ([`crate::embed`]): unit vectors (`dims` long if given) and the tokens
+    /// they took. Backends without an embedding pass say so.
+    fn embed(
+        &mut self,
+        _inputs: &[String],
+        _dims: Option<usize>,
+        _stats: &mut crate::embed::Stats,
+    ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+        anyhow::bail!("this backend doesn't serve embeddings")
+    }
+    /// Several embeddings requests in one go, `done(i, ..)` called for each as it finishes.
+    /// By default one [`embed`](Self::embed) each; [`Engine`] packs them into shared passes.
+    fn embed_batch(
+        &mut self,
+        reqs: &[(&[String], Option<usize>)],
+        done: &mut dyn FnMut(usize, anyhow::Result<(Vec<Vec<f32>>, usize)>, crate::embed::Stats),
+    ) {
+        for (i, (inputs, dims)) in reqs.iter().enumerate() {
+            let mut st = crate::embed::Stats::default();
+            let r = self.embed(inputs, *dims, &mut st);
+            done(i, r, st);
+        }
+    }
     fn vision(&self) -> bool {
         false
     }
@@ -343,6 +393,21 @@ impl<D: ComputeDevice + 'static> Backend for Engine<D> {
     fn context_window(&self) -> usize {
         Engine::context_window(self)
     }
+    fn embed(
+        &mut self,
+        inputs: &[String],
+        dims: Option<usize>,
+        stats: &mut crate::embed::Stats,
+    ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+        Engine::embed(self, inputs, dims, stats)
+    }
+    fn embed_batch(
+        &mut self,
+        reqs: &[(&[String], Option<usize>)],
+        done: &mut dyn FnMut(usize, anyhow::Result<(Vec<Vec<f32>>, usize)>, crate::embed::Stats),
+    ) {
+        Engine::embed_batch(self, reqs, done)
+    }
     fn vision(&self) -> bool {
         self.model.sees_images()
     }
@@ -483,6 +548,7 @@ where
         crate::auth::identity_path().as_deref(),
     )?);
     let node = Arc::new(Node {
+        pull: Default::default(),
         id: crate::node::node_id(),
         queue: Queue::new(),
         state: Mutex::new(NodeState::default()),
@@ -581,11 +647,14 @@ fn router(
     let mut api = Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/prefill", post(prefill))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/models", get(models))
         .route("/props", get(props))
         .route("/node", get(node_info))
         .route("/models/load", post(load_model))
         .route("/models/unload", post(unload_model))
+        .route("/models/pull", post(pull_model).delete(cancel_pull))
+        .route("/models/delete", post(delete_model))
         .with_state(app);
     if let Some(image) = image {
         api = api.merge(image);
@@ -765,6 +834,94 @@ where
                     };
                     let _ = reply.send(result);
                 }
+                Job::Embed {
+                    inputs,
+                    dims,
+                    reply,
+                    trace,
+                } => self.embed(inputs, dims, reply, trace),
+            }
+        }
+    }
+
+    /// Run an embeddings job together with the embeddings jobs queued right behind it (the
+    /// run at the front of the queue, so nothing is reordered and a chat job waits no longer
+    /// than it would have), packed into shared passes.
+    fn embed(&mut self, inputs: Vec<String>, dims: Option<usize>, reply: EmbedReply, trace: Trace) {
+        // The merged requests: (inputs, dims), and each one's reply and trace until answered.
+        let mut jobs: Vec<(Vec<String>, Option<usize>)> = Vec::new();
+        let mut replies: Vec<Option<(EmbedReply, Trace)>> = Vec::new();
+        let queue = &self.node.queue;
+        let mut take = |inputs: Vec<String>, dims, reply: EmbedReply, mut trace: Trace| {
+            if reply.is_closed() {
+                trace.finish_embed(&Default::default(), End::Cancelled, None);
+                return 0;
+            }
+            trace.dequeued(|| queue.len());
+            let n = inputs.len();
+            jobs.push((inputs, dims));
+            replies.push(Some((reply, trace)));
+            n
+        };
+        let mut n = take(inputs, dims, reply, trace);
+        let until = Instant::now() + embed_gather();
+        while n < crate::embed::MERGE_INPUTS {
+            let next = queue.pop_next_if(|_, j| {
+                matches!(j, Job::Embed { inputs, .. } if n + inputs.len() <= crate::embed::MERGE_INPUTS)
+            });
+            match next {
+                Some((
+                    _,
+                    Job::Embed {
+                        inputs,
+                        dims,
+                        reply,
+                        trace,
+                    },
+                )) => {
+                    n += take(inputs, dims, reply, trace);
+                }
+                Some(_) => unreachable!("pop_next_if took a non-embed job"),
+                None if !queue.is_empty() || Instant::now() >= until => break,
+                None => std::thread::sleep(Duration::from_micros(100)),
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let reqs: Vec<(&[String], Option<usize>)> =
+            jobs.iter().map(|j| (j.0.as_slice(), j.1)).collect();
+        let mut done = |i: usize,
+                        r: anyhow::Result<(Vec<Vec<f32>>, usize)>,
+                        st: crate::embed::Stats,
+                        name: &str| {
+            let Some((reply, trace)) = replies[i].take() else {
+                return;
+            };
+            let r = r
+                .map(|(v, n)| (v, n, name.to_string()))
+                .map_err(|e| format!("{e:#}"));
+            match &r {
+                Ok(_) if reply.is_closed() => trace.finish_embed(&st, End::Cancelled, None),
+                Ok(_) => trace.finish_embed(&st, End::Ok, None),
+                Err(e) => trace.finish_embed(&st, End::Error, Some(e)),
+            }
+            let _ = reply.send(r);
+        };
+        match &mut self.engine {
+            None => {
+                for i in 0..reqs.len() {
+                    done(
+                        i,
+                        Err(anyhow::anyhow!("no model loaded")),
+                        Default::default(),
+                        "",
+                    );
+                }
+            }
+            Some((name, e)) => {
+                let name = name.clone();
+                e.embed_batch(&reqs, &mut |i, r, st| done(i, r, st, &name));
             }
         }
     }
@@ -1396,6 +1553,7 @@ fn describe(node: &Node, cache_keys: bool) -> Value {
             })
         })
         .collect();
+    let (pulling, last_pull) = node.pull.json();
     json!({
         "schema": crate::node::SCHEMA,
         "node_id": node.id,
@@ -1406,7 +1564,7 @@ fn describe(node: &Node, cache_keys: bool) -> Value {
         "name": node.name,
         "version": env!("CARGO_PKG_VERSION"),
         "hardware": hw.json(),
-        "models": { "loaded": loaded, "loading": loading, "on_disk": on_disk },
+        "models": { "loaded": loaded, "loading": loading, "on_disk": on_disk, "pulling": pulling, "last_pull": last_pull },
         "queue": { "running": running, "waiting": waiting },
         "image_model": node.image.as_ref().map(|image|json!({
             "id":crate::image_server::MODEL_ID, "path":image.path, "resident":image.resident.load(std::sync::atomic::Ordering::Relaxed),
@@ -1440,6 +1598,98 @@ async fn load_model(State(app): State<App>, Json(body): Json<Value>) -> Response
 /// `POST /models/unload`: free the model's memory.
 async fn unload_model(State(app): State<App>) -> Response {
     control(&app, |reply| Job::Unload { reply }).await
+}
+
+/// `POST /models/pull {"model", "revision"?, "files": [{"path", "url", "sha256", "size"}]}`:
+/// download a model into the Hugging Face cache (see [`crate::pull`]). Answers 202 once it has
+/// started; `/node`'s `models.pulling` follows it and `models.last_pull` says how it ended.
+async fn pull_model(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let spec: crate::pull::Spec = match serde_json::from_value(body) {
+        Ok(s) => s,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let model = spec.model.clone();
+    let hw = (app.node.hardware)();
+    let dtype = app.node.dtype;
+    // Fits the device on its own (the node runs one model; loading swaps the old one out).
+    let fits = move |config: Option<&[u8]>, weights: u64| -> Result<(), String> {
+        let Some(config) = config else { return Ok(()) };
+        let need = crate::node::need_from(config, weights, dtype)
+            .map_err(|e| format!("config.json: {e}"))?;
+        if need.total() > hw.total_bytes {
+            return Err(format!(
+                "{model} needs {} bytes of memory; this node has {}",
+                need.total(),
+                hw.total_bytes
+            ));
+        }
+        Ok(())
+    };
+    let model = spec.model.clone();
+    match app.node.pull.start(spec, fits).await {
+        Ok(total) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "pulling": model, "total_bytes": total })),
+        )
+            .into_response(),
+        Err(crate::pull::Refused::Bad(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(crate::pull::Refused::Busy(e)) => error(StatusCode::CONFLICT, e),
+        Err(crate::pull::Refused::TooBig(e)) => error(StatusCode::INSUFFICIENT_STORAGE, e),
+    }
+}
+
+/// `DELETE /models/pull`: stop the running pull (what it downloaded stays; pulling the same
+/// model again resumes).
+async fn cancel_pull(State(app): State<App>) -> Response {
+    match app.node.pull.cancel() {
+        Some(model) => Json(json!({ "cancelled": model })).into_response(),
+        None => error(StatusCode::NOT_FOUND, "nothing is being pulled"),
+    }
+}
+
+/// `POST /models/delete {"model": "<repo id>"}`: remove a model from the Hugging Face cache.
+/// Refused for the loaded (or loading) model and one being pulled.
+async fn delete_model(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let Some(model) = body["model"].as_str().map(String::from) else {
+        return error(StatusCode::BAD_REQUEST, "model must be a string");
+    };
+    let check = crate::pull::Spec {
+        model: model.clone(),
+        revision: None,
+        files: vec![crate::pull::File {
+            path: "x".into(),
+            url: "https://x".into(),
+            sha256: "0".repeat(64),
+            size: 0,
+        }],
+    };
+    if let Err(e) = check.check() {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
+    {
+        let st = app.node.state();
+        let busy = st.model.as_ref().map(|m| m.name.as_str()) == Some(model.as_str())
+            || st.loading.as_ref().map(|l| l.0.as_str()) == Some(model.as_str());
+        if busy {
+            return error(
+                StatusCode::CONFLICT,
+                format!("{model} is loaded; unload it first"),
+            );
+        }
+    }
+    if app.node.pull.pulling().as_deref() == Some(model.as_str()) {
+        return error(
+            StatusCode::CONFLICT,
+            format!("{model} is being pulled; cancel it first"),
+        );
+    }
+    match tokio::task::spawn_blocking(move || crate::pull::delete(&model).map(|d| (model, d))).await
+    {
+        Ok(Ok((model, true))) => Json(json!({ "deleted": model })).into_response(),
+        Ok(Ok((model, false))) => error(StatusCode::NOT_FOUND, format!("{model} isn't on disk")),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 /// Run a load or unload on the worker, when no request is running or waiting.
@@ -1492,6 +1742,16 @@ fn request_id(headers: &HeaderMap) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// A request's `x-frog-priority`. Without one, a chat is interactive and a prefill
+/// (`/v1/prefill`) background: nobody waits on a warm-up, so it gives way to the requests
+/// people do wait on, the one it warms included, instead of holding them up.
+fn priority(headers: &HeaderMap, prefill_only: bool) -> Result<Priority, String> {
+    match headers.get("x-frog-priority").and_then(|v| v.to_str().ok()) {
+        None if prefill_only => Ok(Priority::Background),
+        named => Priority::parse(named),
+    }
+}
+
 /// Queue a request for the loaded model, at its `x-frog-priority`, with its prompt counted.
 #[allow(clippy::result_large_err)]
 async fn submit(
@@ -1499,8 +1759,8 @@ async fn submit(
     headers: &HeaderMap,
     req: Request,
 ) -> Result<(String, mpsc::UnboundedReceiver<Out>), Response> {
-    let priority = Priority::parse(headers.get("x-frog-priority").and_then(|v| v.to_str().ok()))
-        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+    let priority =
+        priority(headers, req.prefill_only).map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     let (model, prompter) = {
         let st = app.node.state();
         let m = st
@@ -1714,6 +1974,25 @@ fn normalize_messages(messages: &Value) -> Result<(Value, Vec<Vec<u8>>), String>
 mod tests {
     use super::{Backend, Outcome, Request};
 
+    #[test]
+    fn a_prefill_without_a_priority_is_background() {
+        use crate::queue::Priority;
+        use axum::http::HeaderMap;
+        let none = HeaderMap::new();
+        let mut interactive = HeaderMap::new();
+        interactive.insert("x-frog-priority", "interactive".parse().unwrap());
+        let mut bogus = HeaderMap::new();
+        bogus.insert("x-frog-priority", "urgent".parse().unwrap());
+        assert_eq!(super::priority(&none, true), Ok(Priority::Background));
+        assert_eq!(super::priority(&none, false), Ok(Priority::Interactive));
+        assert_eq!(
+            super::priority(&interactive, true),
+            Ok(Priority::Interactive),
+            "a client that names one gets it"
+        );
+        assert!(super::priority(&bogus, true).is_err());
+    }
+
     struct FixedBackend {
         failed: bool,
     }
@@ -1784,6 +2063,7 @@ mod tests {
     #[test]
     fn fixed_backend_rejects_swaps_before_resolving_or_loading() {
         let node = std::sync::Arc::new(super::Node {
+            pull: Default::default(),
             id: "test".into(),
             queue: crate::queue::Queue::new(),
             state: std::sync::Mutex::new(super::NodeState::default()),
@@ -2124,6 +2404,37 @@ mod tests {
             fn model_path(&self, _: &str) -> anyhow::Result<std::path::PathBuf> {
                 Ok("/weights/model.gguf".into())
             }
+            fn embed(
+                &mut self,
+                inputs: &[String],
+                _: Option<usize>,
+                st: &mut crate::embed::Stats,
+            ) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+                use std::time::{Duration, SystemTime};
+                let t0 = SystemTime::now();
+                st.tokenize = Some((t0, t0 + Duration::from_millis(1)));
+                for i in 0..2 {
+                    let start = t0 + Duration::from_millis(1 + 10 * i);
+                    st.passes.push(crate::embed::Pass {
+                        start,
+                        end: start + Duration::from_millis(10),
+                        seqs: 2,
+                        tokens: 200,
+                        padded: 312,
+                        pool: crate::blocks::Counters {
+                            allocs: 2,
+                            ..Default::default()
+                        },
+                        requests: 1,
+                        own: 2,
+                        metered: true,
+                    });
+                }
+                st.inputs = inputs.len();
+                st.tokens = 400;
+                st.finish_secs = 0.0005;
+                Ok((vec![vec![1.0]; inputs.len()], 400))
+            }
         }
 
         let spans = Spans::default();
@@ -2137,6 +2448,7 @@ mod tests {
         crate::telemetry::install(&tp, &mp);
 
         let node = std::sync::Arc::new(super::Node {
+            pull: Default::default(),
             id: "test".into(),
             queue: crate::queue::Queue::new(),
             state: std::sync::Mutex::new(super::NodeState::default()),
@@ -2144,6 +2456,8 @@ mod tests {
             dtype: crate::model::Dtype::F32,
             resources: Default::default(),
             image: None,
+            identity: std::sync::Arc::new(crate::auth::Identity::load_or_create(None).unwrap()),
+            name: "test".into(),
         });
         let mut worker = super::Worker {
             node,
@@ -2175,6 +2489,32 @@ mod tests {
         );
         headers.insert("x-request-id", "req-7".parse().unwrap());
         run(&mut worker, &headers, "m");
+        // An embeddings request, continuing its own incoming trace.
+        let mut eh = HeaderMap::new();
+        eh.insert(
+            "traceparent",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+                .parse()
+                .unwrap(),
+        );
+        let (etx, mut erx) = tokio::sync::oneshot::channel();
+        let ticket = crate::queue::Ticket {
+            id: 2,
+            priority: crate::queue::Priority::Interactive,
+            prompt_tokens: None,
+            since: std::time::Instant::now(),
+            yields: 0,
+        };
+        worker.dispatch(
+            ticket,
+            super::Job::Embed {
+                inputs: vec!["a".into(); 4],
+                dims: None,
+                reply: etx,
+                trace: Trace::incoming(&eh, "interactive", "m", None),
+            },
+        );
+        assert_eq!(erx.try_recv().unwrap().unwrap().1, 400);
         // A model that's gone: an error, a fresh trace.
         run(&mut worker, &HeaderMap::new(), "other");
         crate::telemetry::step(&crate::engine::StepStats {
@@ -2246,6 +2586,32 @@ mod tests {
         assert!(matches!(failed.status, Status::Error { .. }));
         assert!(attr(failed, "request.id").is_none());
 
+        let etrace = TraceId::from_hex("0af7651916cd43dd8448eb211c80319c").unwrap();
+        let eroot = named("embeddings");
+        assert_eq!(eroot.len(), 1);
+        let eroot = eroot[0];
+        assert_eq!(eroot.span_context.trace_id(), etrace);
+        assert_eq!(eroot.parent_span_id.to_string(), "b7ad6b7169203331");
+        assert_eq!(eroot.span_kind, SpanKind::Server);
+        assert_eq!(attr(eroot, "inputs"), Some(V::I64(4)));
+        assert_eq!(attr(eroot, "passes"), Some(V::I64(2)));
+        let under = |n: &str| -> Vec<&SpanData> {
+            got.iter()
+                .filter(|s| s.name == n && s.parent_span_id == eroot.span_context.span_id())
+                .collect()
+        };
+        assert_eq!(under("queued").len(), 1);
+        assert_eq!(under("tokenize").len(), 1);
+        assert_eq!(under("pool").len(), 1);
+        let fw = under("forward");
+        assert_eq!(fw.len(), 2);
+        assert_eq!(attr(fw[0], "sequences"), Some(V::I64(2)));
+        assert_eq!(attr(fw[0], "tokens"), Some(V::I64(200)));
+        assert_eq!(attr(fw[0], "padded_tokens"), Some(V::I64(312)));
+        assert_eq!(attr(fw[0], "kv.allocs"), Some(V::I64(2)));
+        assert_eq!(attr(fw[0], "shared.requests"), Some(V::I64(1)));
+        assert_eq!(attr(fw[0], "own.sequences"), Some(V::I64(2)));
+
         mp.force_flush().unwrap();
         let names = metrics.0.lock().unwrap().clone();
         for m in [
@@ -2255,6 +2621,16 @@ mod tests {
             "tang_llm.prefix.hit_ratio",
             "tang_llm.queue.depth",
             "tang_llm.stream.tokens_per_second",
+            "tang_llm.embed.requests",
+            "tang_llm.embed.passages",
+            "tang_llm.embed.tokens",
+            "tang_llm.embed.pass.duration",
+            "tang_llm.embed.pass.sequences",
+            "tang_llm.embed.pass.tokens",
+            "tang_llm.embed.tokens_per_second",
+            "tang_llm.embed.queue.wait",
+            "tang_llm.embed.tokenize.duration",
+            "tang_llm.kv.block_allocs",
         ] {
             assert!(names.iter().any(|n| n == m), "{m} missing from {names:?}");
         }
@@ -2265,6 +2641,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let node = std::sync::Arc::new(super::Node {
+            pull: Default::default(),
             id: "test".into(),
             queue: crate::queue::Queue::new(),
             state: std::sync::Mutex::new(super::NodeState::default()),
@@ -2326,6 +2703,185 @@ mod tests {
     }
 }
 
+/// Concurrent embeddings jobs merge into one worker turn: only the run at the front of the
+/// queue, each answered (or failed, or cancelled) on its own.
+#[cfg(test)]
+mod embed_merge {
+    use super::{Backend, Job, Request};
+    use crate::chat::Piece;
+    use crate::engine::{Finish, Usage};
+    use crate::queue::{Priority, Ticket};
+    use crate::telemetry::Trace;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+
+    /// Each input's vector is `[its length]`; "bad" fails its request. Records each call's
+    /// request sizes.
+    /// Receivers it drops as its call starts: clients that leave mid-turn.
+    struct Echo(Arc<Mutex<Vec<Vec<usize>>>>, Arc<Mutex<Vec<Rx>>>);
+    impl Backend for Echo {
+        fn context_window(&self) -> usize {
+            1024
+        }
+        fn complete(
+            &mut self,
+            _: &Request,
+            _: &mut dyn FnMut(Piece) -> bool,
+        ) -> anyhow::Result<(Finish, Usage)> {
+            unreachable!()
+        }
+        fn embed_batch(
+            &mut self,
+            reqs: &[(&[String], Option<usize>)],
+            done: &mut dyn FnMut(
+                usize,
+                anyhow::Result<(Vec<Vec<f32>>, usize)>,
+                crate::embed::Stats,
+            ),
+        ) {
+            self.1.lock().unwrap().clear();
+            self.0
+                .lock()
+                .unwrap()
+                .push(reqs.iter().map(|r| r.0.len()).collect());
+            for (i, (inputs, _)) in reqs.iter().enumerate() {
+                let r = if inputs.iter().any(|t| t == "bad") {
+                    Err(anyhow::anyhow!("bad input"))
+                } else {
+                    Ok((
+                        inputs.iter().map(|t| vec![t.len() as f32]).collect(),
+                        inputs.len(),
+                    ))
+                };
+                done(i, r, Default::default());
+            }
+        }
+    }
+
+    type W = super::Worker<Echo, fn(&str) -> anyhow::Result<Echo>>;
+    type Rx = oneshot::Receiver<Result<(Vec<Vec<f32>>, usize, String), String>>;
+
+    fn worker() -> (W, Arc<Mutex<Vec<Vec<usize>>>>, Arc<Mutex<Vec<Rx>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let leave = Arc::new(Mutex::new(Vec::new()));
+        let node = Arc::new(super::Node {
+            pull: Default::default(),
+            id: "test".into(),
+            queue: crate::queue::Queue::new(),
+            state: Mutex::new(super::NodeState::default()),
+            hardware: Arc::new(crate::node::Hardware::default),
+            dtype: crate::model::Dtype::F32,
+            resources: Default::default(),
+            image: None,
+            identity: Arc::new(crate::auth::Identity::load_or_create(None).unwrap()),
+            name: "test".into(),
+        });
+        let w = super::Worker {
+            node,
+            engine: Some(("m".into(), Echo(calls.clone(), leave.clone()))),
+            load: (|_: &str| unreachable!()) as fn(&str) -> anyhow::Result<Echo>,
+            batch: Vec::new(),
+        };
+        (w, calls, leave)
+    }
+
+    fn embed(w: &W, inputs: &[&str]) -> Rx {
+        let (tx, rx) = oneshot::channel();
+        w.node.queue.push(
+            Priority::Interactive,
+            None,
+            Job::Embed {
+                inputs: inputs.iter().map(|s| s.to_string()).collect(),
+                dims: None,
+                reply: tx,
+                trace: Trace::none(),
+            },
+        );
+        rx
+    }
+
+    fn chat(w: &W) {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        w.node.queue.push(
+            Priority::Interactive,
+            Some(8),
+            Job::Complete {
+                req: Box::new(super::parse(&serde_json::json!({"messages": []})).unwrap()),
+                prompt: None,
+                tx,
+                model: "m".into(),
+                before: None,
+                request_id: None,
+                trace: Trace::none(),
+            },
+        );
+    }
+
+    fn turn(w: &mut W) -> Ticket {
+        let (t, j) = w.node.queue.try_pop().unwrap();
+        w.dispatch(t.clone(), j);
+        t
+    }
+
+    #[test]
+    fn queued_requests_share_a_turn_each_with_its_own_answer() {
+        let (mut w, calls, _) = worker();
+        let mut a = embed(&w, &["x", "yy"]);
+        let mut bad = embed(&w, &["zzz", "bad"]);
+        let gone = embed(&w, &["cancelled"]);
+        drop(gone);
+        let mut c = embed(&w, &["wwww"]);
+        turn(&mut w);
+        // One call, the cancelled request left out.
+        assert_eq!(*calls.lock().unwrap(), vec![vec![2, 2, 1]]);
+        let (v, n, m) = a.try_recv().unwrap().unwrap();
+        assert_eq!((v, n, m.as_str()), (vec![vec![1.0], vec![2.0]], 2, "m"));
+        assert_eq!(bad.try_recv().unwrap().unwrap_err(), "bad input");
+        assert_eq!(c.try_recv().unwrap().unwrap().0, vec![vec![4.0]]);
+        assert!(w.node.queue.is_empty());
+    }
+
+    #[test]
+    fn a_client_leaving_mid_turn_leaves_the_others_answered() {
+        let (mut w, calls, leave) = worker();
+        let mut a = embed(&w, &["x"]);
+        leave.lock().unwrap().push(embed(&w, &["yy"]));
+        let mut c = embed(&w, &["zzz"]);
+        turn(&mut w);
+        assert_eq!(*calls.lock().unwrap(), vec![vec![1, 1, 1]]);
+        assert_eq!(a.try_recv().unwrap().unwrap().0, vec![vec![1.0]]);
+        assert_eq!(c.try_recv().unwrap().unwrap().0, vec![vec![3.0]]);
+    }
+
+    #[test]
+    fn a_chat_job_is_not_passed_by_embeds_behind_it() {
+        let (mut w, calls, _) = worker();
+        let mut first = embed(&w, &["a"]);
+        chat(&w);
+        let mut later: Vec<Rx> = (0..100).map(|_| embed(&w, &["b"])).collect();
+        turn(&mut w);
+        // Only the embed ahead of the chat job ran; the chat job is next.
+        assert_eq!(*calls.lock().unwrap(), vec![vec![1]]);
+        assert!(first.try_recv().unwrap().is_ok());
+        let (_, next) = w.node.queue.try_pop().unwrap();
+        assert!(matches!(next, Job::Complete { .. }));
+        // Then the hundred behind it go in one turn.
+        turn(&mut w);
+        assert_eq!(calls.lock().unwrap()[1].len(), 100);
+        assert!(later.iter_mut().all(|r| r.try_recv().unwrap().is_ok()));
+    }
+
+    #[test]
+    fn a_turn_stops_at_the_merge_cap() {
+        let (mut w, calls, _) = worker();
+        let big = vec!["t"; crate::embed::MERGE_INPUTS / 2 + 1];
+        let _rx: Vec<Rx> = (0..3).map(|_| embed(&w, &big)).collect();
+        turn(&mut w);
+        assert_eq!(calls.lock().unwrap()[0].len(), 1);
+        assert_eq!(w.node.queue.len(), 2);
+    }
+}
+
 /// A failed step ends only the streams it names; a device fault ends all and marks the
 /// node unhealthy.
 #[cfg(test)]
@@ -2384,6 +2940,7 @@ mod step_failures {
 
     fn worker(fail: fn(&[usize]) -> anyhow::Result<()>) -> W {
         let node = std::sync::Arc::new(super::Node {
+            pull: Default::default(),
             id: "test".into(),
             queue: crate::queue::Queue::new(),
             state: std::sync::Mutex::new(super::NodeState::default()),
@@ -2574,6 +3131,7 @@ mod context_limits {
 
     fn worker() -> W {
         let node = std::sync::Arc::new(super::Node {
+            pull: Default::default(),
             id: "test".into(),
             queue: crate::queue::Queue::new(),
             state: std::sync::Mutex::new(super::NodeState::default()),
@@ -2725,6 +3283,10 @@ pub fn parse(body: &Value) -> Result<Request, String> {
             _ => Vec::new(),
         },
         cache_key: body["prompt_cache_key"].as_str().map(String::from),
+        tenant: body["user"]
+            .as_str()
+            .or(body["safety_identifier"].as_str())
+            .map(String::from),
         prefill_only: false,
     })
 }
@@ -2769,6 +3331,98 @@ fn usage_json(u: &Usage) -> Value {
             // completion_tokens / decode_steps
             "decode_steps": u.decode_steps,
         },
+    })
+}
+
+/// `POST /v1/embeddings` (OpenAI): `input` a string or an array of strings, `dimensions`
+/// optional (Matryoshka truncation, then re-normalised), `encoding_format` `float` or
+/// `base64` (little-endian f32). Token-id inputs aren't taken.
+async fn embeddings(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let (inputs, dims, base64) = match parse_embeddings(&body) {
+        Ok(x) => x,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    let rid = request_id(&headers);
+    let trace = Trace::incoming(&headers, "interactive", model, rid.as_deref());
+    let (tx, rx) = oneshot::channel();
+    app.node.queue.push(
+        Priority::Interactive,
+        None,
+        Job::Embed {
+            inputs,
+            dims,
+            reply: tx,
+            trace,
+        },
+    );
+    let (vecs, tokens, model) = match rx.await {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) if e.starts_with("dimensions") || e.contains("past the context") => {
+            return error(StatusCode::BAD_REQUEST, e)
+        }
+        Ok(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "model worker stopped"),
+    };
+    Json(embeddings_json(&vecs, tokens, &model, base64)).into_response()
+}
+
+/// An embeddings body's inputs, `dimensions` and whether it wants base64.
+fn parse_embeddings(body: &Value) -> Result<(Vec<String>, Option<usize>, bool), String> {
+    let inputs: Vec<String> = match &body["input"] {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(a) if !a.is_empty() => a
+            .iter()
+            .map(|v| v.as_str().map(String::from))
+            .collect::<Option<_>>()
+            .ok_or("input must be a string or an array of strings")?,
+        _ => return Err("input must be a string or a non-empty array of strings".into()),
+    };
+    if inputs.iter().any(String::is_empty) {
+        return Err("input must not contain empty strings".into());
+    }
+    let dims = match &body["dimensions"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|&d| d > 0)
+                .ok_or("dimensions must be a positive integer")? as usize,
+        ),
+    };
+    let base64 = match body["encoding_format"].as_str() {
+        None | Some("float") => false,
+        Some("base64") => true,
+        Some(f) => return Err(format!("unknown encoding_format {f:?}")),
+    };
+    Ok((inputs, dims, base64))
+}
+
+fn embeddings_json(vecs: &[Vec<f32>], tokens: usize, model: &str, base64: bool) -> Value {
+    let data: Vec<Value> = vecs
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let embedding = if base64 {
+                let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                json!(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes
+                ))
+            } else {
+                json!(v)
+            };
+            json!({ "object": "embedding", "index": i, "embedding": embedding })
+        })
+        .collect();
+    json!({
+        "object": "list",
+        "data": data,
+        "model": model,
+        "usage": { "prompt_tokens": tokens, "total_tokens": tokens },
     })
 }
 
@@ -2991,6 +3645,44 @@ async fn collect_response(
 
 /// Pairing and the gate end to end, over HTTP, with a Rust client doing the client's side.
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod embeddings_tests {
+    use super::*;
+
+    #[test]
+    fn parses_openai_bodies() {
+        let (i, d, b) = parse_embeddings(&json!({"input": "hi"})).unwrap();
+        assert_eq!((i, d, b), (vec!["hi".to_string()], None, false));
+        let (i, d, b) = parse_embeddings(
+            &json!({"input": ["a", "b"], "dimensions": 256, "encoding_format": "base64"}),
+        )
+        .unwrap();
+        assert_eq!((i.len(), d, b), (2, Some(256), true));
+        for bad in [
+            json!({}),
+            json!({"input": []}),
+            json!({"input": [1, 2]}),
+            json!({"input": ""}),
+            json!({"input": "x", "dimensions": 0}),
+            json!({"input": "x", "encoding_format": "int8"}),
+        ] {
+            assert!(parse_embeddings(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn answers_in_the_openai_shape() {
+        let v = embeddings_json(&[vec![1.0, 0.0], vec![0.0, 1.0]], 7, "m", false);
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["data"][1]["index"], 1);
+        assert_eq!(v["data"][1]["embedding"], json!([0.0, 1.0]));
+        assert_eq!(v["usage"]["prompt_tokens"], 7);
+        let b = embeddings_json(&[vec![1.0]], 1, "m", true);
+        assert_eq!(b["data"][0]["embedding"], "AACAPw==");
+    }
+}
+
+#[cfg(test)]
 mod node_auth {
     use super::{App, Node, NodeState, Queue};
     use crate::auth::{Auth, Identity};
@@ -3021,6 +3713,7 @@ mod node_auth {
         let identity =
             Arc::new(Identity::load_or_create(Some(&dir.join("node-identity"))).unwrap());
         let node = Arc::new(Node {
+            pull: Default::default(),
             id: "0123456789abcdef0123456789abcdef".into(),
             queue: Queue::new(),
             state: Mutex::new(NodeState::default()),

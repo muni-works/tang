@@ -1145,6 +1145,30 @@ pub trait ComputeDevice: Send + 'static {
         )
     }
 
+    /// Attention for several whole sequences in one call (embedding batches): what
+    /// [`attention_prep_paged`](Self::attention_prep_paged), a `query_scale` and causal
+    /// [`kv_attention_paged`](Self::kv_attention_paged) do for each, with no window. Sequence
+    /// `i` is rows `segs[i].1 .. segs[i].1 + segs[i].2` of `qkv`, written at positions
+    /// `0..len` of its pages. Returns the attention output for every row, or `None` when not
+    /// implemented here (do it per sequence).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_paged_segs(
+        &self,
+        _qkv: &Self::Buffer,
+        _q_norm: Option<&Self::Buffer>,
+        _k_norm: Option<&Self::Buffer>,
+        _cos: &Self::Buffer,
+        _sin: &Self::Buffer,
+        _k_pool: &mut Self::Buffer,
+        _v_pool: &mut Self::Buffer,
+        _segs: &[(Pages<Self::Buffer>, usize, usize)],
+        _shape: (usize, usize, usize),
+        _eps: f32,
+        _query_scale: f32,
+    ) -> Option<Self::Buffer> {
+        None
+    }
+
     /// Attention for one new token from each of several sequences (batched decode): row `i`
     /// of `qkv` (`[rows, (nh + 2*nkv) * hd]`) is at position `rows.pos[i]` of its own paged
     /// cache. Does what [`attention_prep_paged`](Self::attention_prep_paged), a

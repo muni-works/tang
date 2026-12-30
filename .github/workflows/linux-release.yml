@@ -3,6 +3,13 @@
 # names and layout must match frog's site/node.sh and docs/tang-linux-release.md.
 # Runs on a `v*` tag push, or by hand (workflow_dispatch) with an existing tag.
 # Without GitHub runners, scripts/release-linux.sh builds the same tarballs on mew or a pod.
+#
+# Jetson (Orin, SM 8.7, JetPack 6 / CUDA 12.2–12.6) uses the aarch64 cuda12 asset; no JetPack/L4T
+# image is needed. The binary links no CUDA library: cudarc dlopens libcuda and libnvrtc at run
+# time and resolves each symbol lazily, so the SBSA `nvidia/cuda` image builds a binary that loads
+# JetPack's libraries. Kernels are CUDA C compiled by the device's own NVRTC at run time to PTX
+# (compute_80/86, or the device's sm_87 in tang-moe), which the driver JITs for sm_87.
+# Checked: the aarch64 cuda leg builds in that image (glibc floor 2.34). Not yet run on an Orin.
 name: linux release
 
 on:

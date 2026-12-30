@@ -407,6 +407,10 @@ impl CudaComputeDevice {
             return Some(self.finish(out));
         }
 
+        if m > SMALL_GEMM_ROWS && w.is_bf16() && bf16_gemm() {
+            self.gemm_bf16_tc(x, w, &mut out, m, k, n);
+            return Some(self.finish(out));
+        }
         let chunk = (DEQUANT_CHUNK / k).clamp(1, n);
         let mut scratch = self.pool_alloc_uninit_f32(chunk * k);
         let mut row0 = 0;
@@ -439,6 +443,51 @@ impl CudaComputeDevice {
             row0 += rows;
         }
         Some(self.finish(out))
+    }
+
+    /// `out = x · wᵀ` on bf16 tensor cores (`cublasGemmEx`, f32 accumulate and output): `x`
+    /// rounded to bf16, `w` read as stored. For embedding passes (`TANG_BF16_GEMM=1`).
+    fn gemm_bf16_tc(
+        &self,
+        x: &CudaBuffer,
+        w: &CudaBuffer,
+        out: &mut CudaBuffer,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) {
+        use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cudaDataType_t};
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        let xb = self.convert_f32_to_bf16(x);
+        let (alpha, beta) = (1.0f32, 0.0f32);
+        let (w_ptr, _rw) = w.bf16_data().device_ptr(&self.stream);
+        let (x_ptr, _rx) = xb.bf16_data().device_ptr(&self.stream);
+        let (o_ptr, _ro) = out.f32_data_mut().device_ptr_mut(&self.stream);
+        // Column-major: out^T (n x m) = W^T-view (k x n)^T · x^T (k x m).
+        unsafe {
+            cudarc::cublas::result::gemm_ex(
+                *self.cublas.handle(),
+                cublasOperation_t::CUBLAS_OP_T,
+                cublasOperation_t::CUBLAS_OP_N,
+                n as i32,
+                m as i32,
+                k as i32,
+                (&alpha) as *const f32 as *const _,
+                w_ptr as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                x_ptr as *const _,
+                cudaDataType_t::CUDA_R_16BF,
+                k as i32,
+                (&beta) as *const f32 as *const _,
+                o_ptr as *mut _,
+                cudaDataType_t::CUDA_R_32F,
+                n as i32,
+                cublasComputeType_t::CUBLAS_COMPUTE_32F,
+                cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+            .expect("cuBLAS bf16 gemm_ex failed");
+        }
     }
 
     /// Whether `gemm_tc_q4` can take `w`: 4-bit with groups of a multiple of 32, on sm_80+
@@ -911,6 +960,109 @@ impl CudaComputeDevice {
     /// Attention over a KV cache (see `ComputeDevice::kv_attention_window`): split-KV for
     /// decode, tiled for batches. `bidir`: every query sees the whole batch.
     #[allow(clippy::too_many_arguments)]
+    /// [`crate::ComputeDevice::attention_paged_segs`]: one `attention_prep_rows` launch over
+    /// every row (each at its index in its own sequence), then one `attn_prefill_segs`. None
+    /// when the shape, precision or pages don't fit the kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_segs_llm(
+        &self,
+        qkv: &CudaBuffer,
+        q_norm: Option<&CudaBuffer>,
+        k_norm: Option<&CudaBuffer>,
+        cos: &CudaBuffer,
+        sin: &CudaBuffer,
+        k_pool: &mut CudaBuffer,
+        v_pool: &mut CudaBuffer,
+        segs: &[(crate::Pages<CudaBuffer>, usize, usize)],
+        (nh, nkv, hd): (usize, usize, usize),
+        eps: f32,
+        query_scale: f32,
+    ) -> Option<CudaBuffer> {
+        let sh = segs.first()?.0.shift();
+        if qkv.is_bf16()
+            || hd % 2 != 0
+            || hd > 128
+            || nh % nkv != 0
+            || segs.iter().any(|s| s.0.shift() != sh || s.2 == 0)
+        {
+            return None;
+        }
+        let bf16 = Self::kv_bf16(k_pool, v_pool);
+        let rows: usize = segs.iter().map(|s| s.1 + s.2).max()?;
+        // Grid y limits: rows for the prep, sequences on z for the attention.
+        if rows > 65535 || segs.len() > 65535 {
+            return None;
+        }
+        let longest = segs.iter().map(|s| s.2).max()?;
+        let mut ids = Vec::new();
+        let mut meta = Vec::with_capacity(segs.len() * 3);
+        let (mut rp, mut rt) = (vec![0u32; rows], vec![0u32; rows]);
+        for (pages, row, len) in segs {
+            let off = ids.len() as u32;
+            meta.extend([*row as u32, *len as u32, off]);
+            for t in 0..*len {
+                rp[row + t] = t as u32;
+                rt[row + t] = off;
+            }
+            ids.extend_from_slice(pages.ids);
+        }
+        let (table, meta) = (self.upload_u32(&ids), self.upload_u32(&meta));
+        let (rp, rt) = (self.upload_u32(&rp), self.upload_u32(&rt));
+        let (nh_u, nkv_u, hd_u) = (nh as u32, nkv as u32, hd as u32);
+
+        let mut q = self.pool_alloc_uninit_f32(rows * nh * hd);
+        let f = self.kv_func(llm_cuda::ATTN_PREP_CUDA, "attention_prep_rows", bf16);
+        let (qn, kn) = (q_norm.unwrap_or(qkv), k_norm.unwrap_or(qkv));
+        let (has_qn, has_kn) = (q_norm.is_some() as u32, k_norm.is_some() as u32);
+        let mut lb = self.stream.launch_builder(&f);
+        lb.arg(qkv.f32_data())
+            .arg(qn.f32_data())
+            .arg(kn.f32_data())
+            .arg(cos.f32_data())
+            .arg(sin.f32_data())
+            .arg(q.f32_data_mut());
+        kv_arg_mut(&mut lb, k_pool);
+        kv_arg_mut(&mut lb, v_pool);
+        unsafe {
+            lb.arg(&nh_u)
+                .arg(&nkv_u)
+                .arg(&hd_u)
+                .arg(&eps)
+                .arg(&has_qn)
+                .arg(&has_kn)
+                .arg(table.f32_data())
+                .arg(&sh)
+                .arg(rp.f32_data())
+                .arg(rt.f32_data())
+                .launch(blocks((nh + 2 * nkv, rows, 1), 32))
+                .unwrap();
+        }
+        if query_scale != 1.0 {
+            crate::ComputeDevice::scale_buffer(self, &mut q, query_scale);
+        }
+
+        let mut out = self.pool_alloc_uninit_f32(rows * nh * hd);
+        let bq: u32 = 32;
+        let f = self.kv_func(llm_cuda::ATTENTION_CUDA, "attn_prefill_segs", bf16);
+        let mut lb = self.stream.launch_builder(&f);
+        lb.arg(q.f32_data());
+        kv_arg(&mut lb, k_pool);
+        kv_arg(&mut lb, v_pool);
+        unsafe {
+            lb.arg(out.f32_data_mut())
+                .arg(&nh_u)
+                .arg(&nkv_u)
+                .arg(&hd_u)
+                .arg(&bq)
+                .arg(table.f32_data())
+                .arg(&sh)
+                .arg(meta.f32_data())
+                .launch(blocks((longest.div_ceil(bq as usize), nh, segs.len()), 256))
+                .unwrap();
+        }
+        Some(self.finish(out))
+    }
+
     pub(super) fn attention_llm(
         &self,
         q: &CudaBuffer,
@@ -2312,4 +2464,12 @@ mod tests {
     fn metal_elementwise_and_norms_vs_cpu() {
         elementwise_and_norms_vs_cpu(&crate::MetalDevice::new().expect("no Metal device"));
     }
+}
+
+/// `TANG_BF16_GEMM=1`: prefill-sized bf16 linears on bf16 tensor cores (activations rounded to
+/// bf16) instead of widening the weights for an f32 sgemm. Off by default; the embedding
+/// server turns it on.
+fn bf16_gemm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TANG_BF16_GEMM").is_ok_and(|v| v == "1"))
 }

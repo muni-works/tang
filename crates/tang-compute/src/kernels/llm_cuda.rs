@@ -1049,11 +1049,11 @@ extern "C" __global__ void attn_combine(
 
 #define BK 16
 
-extern "C" __global__ void attn_prefill(
+__device__ __forceinline__ void attn_prefill_tile(
     const float* __restrict__ Q, const kv_t* __restrict__ K, const kv_t* __restrict__ V,
     float* __restrict__ O, unsigned int cache_start, unsigned int q_len, unsigned int nh,
     unsigned int nkv, unsigned int D, unsigned int window, unsigned int bidir, unsigned int BQ,
-    const unsigned int* __restrict__ T, unsigned int sh)
+    const unsigned int* __restrict__ T, unsigned int sh, unsigned int qblock, unsigned int head_)
 {
     __shared__ float Qs[32 * 129];        // [BQ][D + 1]; BQ * (D + 1) <= 4128
     __shared__ float KVs[BK * 257];       // [BK][D + 1], K then V
@@ -1061,7 +1061,7 @@ extern "C" __global__ void attn_prefill(
     __shared__ float m_s[32], l_s[32], a_s[32];
 
     unsigned int tid = threadIdx.x;
-    unsigned int head = blockIdx.y, q0 = blockIdx.x * BQ;
+    unsigned int head = head_, q0 = qblock * BQ;
     unsigned int kvh = head / (nh / nkv);
     u64 qs = (u64)nh * D, kvd = (u64)nkv * D;
     unsigned int ld = D + 1;
@@ -1158,6 +1158,31 @@ extern "C" __global__ void attn_prefill(
         unsigned int d = ad + tpr * i;
         if (d < D) op[d] = acc[i] * inv;
     }
+}
+
+extern "C" __global__ void attn_prefill(
+    const float* __restrict__ Q, const kv_t* __restrict__ K, const kv_t* __restrict__ V,
+    float* __restrict__ O, unsigned int cache_start, unsigned int q_len, unsigned int nh,
+    unsigned int nkv, unsigned int D, unsigned int window, unsigned int bidir, unsigned int BQ,
+    const unsigned int* __restrict__ T, unsigned int sh)
+{
+    attn_prefill_tile(Q, K, V, O, cache_start, q_len, nh, nkv, D, window, bidir, BQ, T, sh,
+                      blockIdx.x, blockIdx.y);
+}
+
+/// `attn_prefill` for several sequences in one launch: grid (ceil(longest / BQ), head, seq),
+/// sequence z's rows from `seg[3z]` in Q and O, `seg[3z+1]` of them, causal from position 0
+/// of its own block table (`T + seg[3z+2]`). For embedding batches: fresh caches, no window.
+extern "C" __global__ void attn_prefill_segs(
+    const float* __restrict__ Q, const kv_t* __restrict__ K, const kv_t* __restrict__ V,
+    float* __restrict__ O, unsigned int nh, unsigned int nkv, unsigned int D, unsigned int BQ,
+    const unsigned int* __restrict__ T, unsigned int sh, const unsigned int* __restrict__ seg)
+{
+    unsigned int row = seg[3 * blockIdx.z], len = seg[3 * blockIdx.z + 1];
+    if (blockIdx.x * BQ >= len) return;
+    u64 qs = (u64)nh * D;
+    attn_prefill_tile(Q + row * qs, K, V, O + row * qs, 0, len, nh, nkv, D, 0, 0, BQ,
+                      T + seg[3 * blockIdx.z + 2], sh, blockIdx.x, blockIdx.y);
 }
 
 #undef BK

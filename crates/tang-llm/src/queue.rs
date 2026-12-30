@@ -173,6 +173,22 @@ impl<T> Queue<T> {
         None
     }
 
+    /// The item [`pop`](Self::pop) would return next, if `ok` accepts it (else it stays).
+    pub fn pop_next_if(&self, ok: impl FnOnce(&Ticket, &T) -> bool) -> Option<(Ticket, T)> {
+        let mut l = self.lock();
+        let lane = if l.interactive.is_empty() {
+            &mut l.background
+        } else {
+            &mut l.interactive
+        };
+        let (t, x) = lane.front()?;
+        if ok(t, x) {
+            lane.pop_front()
+        } else {
+            None
+        }
+    }
+
     /// Whether interactive work is waiting (so background prefill should give way).
     pub fn interactive_waiting(&self) -> bool {
         !self.lock().interactive.is_empty()

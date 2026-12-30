@@ -464,6 +464,25 @@ kernel void attn_decode(
     if (lane == 0) { pp[0] = M; pp[1] = L; }
 }
 
+inline void attn_combine_one(device const float* base, device float* o, uint D, uint n_splits, uint tid)
+{
+    float M = -INFINITY;
+    for (uint s = 0; s < n_splits; s++) M = max(M, base[s * (D + 2)]);
+    float L = 0;
+    for (uint s = 0; s < n_splits; s++) {
+        float m = base[s * (D + 2)];
+        if (m != -INFINITY) L += base[s * (D + 2) + 1] * exp(m - M);
+    }
+    for (uint d = tid; d < D; d += 32) {
+        float acc = 0;
+        for (uint s = 0; s < n_splits; s++) {
+            float m = base[s * (D + 2)];
+            if (m != -INFINITY) acc += base[s * (D + 2) + 2 + d] * exp(m - M);
+        }
+        o[d] = acc / L;
+    }
+}
+
 kernel void attn_combine(
     device const float* P [[buffer(0)]],
     device float* O [[buffer(1)]],
@@ -476,22 +495,22 @@ kernel void attn_combine(
     uint n_splits = params[5];
     uint head = tg.x, qi = tg.y;
     device const float* base = P + ((ulong)qi * n_heads + head) * n_splits * (D + 2);
+    attn_combine_one(base, O + (ulong)qi * n_heads * D + head * D, D, n_splits, tid);
+}
 
-    float M = -INFINITY;
-    for (uint s = 0; s < n_splits; s++) M = max(M, base[s * (D + 2)]);
-    float L = 0;
-    for (uint s = 0; s < n_splits; s++) {
-        float m = base[s * (D + 2)];
-        if (m != -INFINITY) L += base[s * (D + 2) + 1] * exp(m - M);
-    }
-    for (uint d = tid; d < D; d += 32) {
-        float o = 0;
-        for (uint s = 0; s < n_splits; s++) {
-            float m = base[s * (D + 2)];
-            if (m != -INFINITY) o += base[s * (D + 2) + 2 + d] * exp(m - M);
-        }
-        O[(ulong)qi * n_heads * D + head * D + d] = o / L;
-    }
+// Batched decode (`attention_paged_rows`): one query per row, row `tg.y` with its own params
+// (stride ROW_PARAMS, `[attn_multi params.., partial offset, groups]`).
+kernel void attn_combine_rows(
+    device const float* P [[buffer(0)]],
+    device float* O [[buffer(1)]],
+    device const uint* PR [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    device const uint* params = PR + tg.y * 13;
+    uint n_heads = params[2], D = params[4], n_splits = params[5], head = tg.x;
+    device const float* base = P + params[11] + (ulong)head * n_splits * (D + 2);
+    attn_combine_one(base, O + (ulong)tg.y * n_heads * D + head * D, D, n_splits, tid);
 }
 "#;
 
@@ -679,11 +698,39 @@ kernel void NAME(                                                               
     attn_multi_body<R, BK, DMAX, NW>(Q, K, V, P, params, T, Qs, KVs, Ps, tg, tid, warp, lane); \
 }
 
+// Batched decode: row r = tg.z / groups, with its own params (stride 13: the 11 above, its
+// partials' offset into P, groups), query and block table; splits past its own count exit.
+#define ATTN_MULTI_ROWS(NAME, R, BK, DMAX, NW)                                               \
+kernel void NAME(                                                                            \
+    device const float* Q [[buffer(0)]], device const kv_t* K [[buffer(1)]],                 \
+    device const kv_t* V [[buffer(2)]], device float* P [[buffer(3)]],                       \
+    device const uint* PR [[buffer(4)]], device const uint* TB [[buffer(5)]],                \
+    device const uint* OFF [[buffer(6)]],                                                    \
+    uint3 tg [[threadgroup_position_in_grid]],                                               \
+    uint tid [[thread_index_in_threadgroup]], uint warp [[simdgroup_index_in_threadgroup]],  \
+    uint lane [[thread_index_in_simdgroup]])                                                 \
+{                                                                                            \
+    threadgroup float Qs[R * (DMAX + 4)];                                                    \
+    threadgroup float KVs[BK * (DMAX + 4)];                                                  \
+    threadgroup float Ps[BK * (R + 4)];                                                      \
+    uint groups = PR[12], r = tg.z / groups;                                                 \
+    device const uint* params = PR + r * 13;                                                 \
+    if (tg.y >= params[5]) return;                                                           \
+    attn_multi_body<R, BK, DMAX, NW>(Q + (ulong)r * params[2] * params[4], K, V,             \
+        P + params[11], params, TB + OFF[r], Qs, KVs, Ps, uint3(tg.x, tg.y, tg.z % groups),  \
+        tid, warp, lane);                                                                    \
+}
+
 ATTN_MULTI(attn_multi_r4, 4, 32, 128, 4)
 ATTN_MULTI(attn_multi_r8, 8, 32, 128, 8)
 ATTN_MULTI(attn_multi_r16, 16, 32, 128, 8)
 ATTN_MULTI(attn_multi_r32, 32, 16, 128, 8)
 ATTN_MULTI(attn_multi_d256, 8, 16, 256, 4)
+ATTN_MULTI_ROWS(attn_multi_rows_r4, 4, 32, 128, 4)
+ATTN_MULTI_ROWS(attn_multi_rows_r8, 8, 32, 128, 8)
+ATTN_MULTI_ROWS(attn_multi_rows_r16, 16, 32, 128, 8)
+ATTN_MULTI_ROWS(attn_multi_rows_r32, 32, 16, 128, 8)
+ATTN_MULTI_ROWS(attn_multi_rows_d256, 8, 16, 256, 4)
 "#;
 
 /// 4-bit affine weights (MLX layout, see `Kind::Q4`): decode GEMV, tiled prefill matmul, and
@@ -1266,23 +1313,13 @@ pub fn kv_source(src: &'static str, bf16: bool) -> &'static str {
 /// element `lane + 32v` pairs with `lane + 32(v + hd/64)` for RoPE, so `hd` must be a multiple
 /// of 64 (at most 256).
 pub const ATTN_PREP_MSL: &str = r#"
-kernel void attention_prep(
-    device const float* QKV [[buffer(0)]],
-    device const float* QN [[buffer(1)]],
-    device const float* KN [[buffer(2)]],
-    device const float* COS [[buffer(3)]],
-    device const float* SIN [[buffer(4)]],
-    device float* Qo [[buffer(5)]],
-    device kv_t* KC [[buffer(6)]],
-    device kv_t* VC [[buffer(7)]],
-    device const uint* params [[buffer(8)]],  // [seq, nh, nkv, hd, pos, eps bits, has_qn, has_kn, page shift]
-    device const uint* T [[buffer(9)]],       // block table (paged caches)
-    uint2 tg [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
+inline void attn_prep_one(
+    device const float* QKV, device const float* QN, device const float* KN,
+    device const float* COS, device const float* SIN, device float* Qo,
+    device kv_t* KC, device kv_t* VC, device const uint* T,
+    uint nh, uint nkv, uint hd, uint pos, float eps, bool has_qn, bool has_kn, uint sh,
+    uint s, uint h, uint lane)
 {
-    uint nh = params[1], nkv = params[2], hd = params[3], pos = params[4];
-    float eps = as_type<float>(params[5]);
-    uint s = tg.y, h = tg.x;
     uint qd = nh * hd, kvd = nkv * hd, row = qd + 2 * kvd;
     uint per = hd / 32, half_v = per / 2, half_dim = hd / 2;
     device const float* src = QKV + (ulong)s * row + h * hd;  // heads are contiguous: q.., k.., v..
@@ -1292,12 +1329,12 @@ kernel void attention_prep(
 
     if (h >= nh + nkv) {  // v head: straight into the cache
         uint kh = h - nh - nkv;
-        device kv_t* dst = VC + kv_row(T, params[8], pos + s) * kvd + kh * hd;
+        device kv_t* dst = VC + kv_row(T, sh, pos + s) * kvd + kh * hd;
         for (uint v = 0; v < per; v++) kv_st(dst + v * 32 + lane, x[v]);
         return;
     }
     bool is_q = h < nh;
-    bool has_norm = is_q ? params[6] != 0 : params[7] != 0;
+    bool has_norm = is_q ? has_qn : has_kn;
     if (has_norm) {
         device const float* w = is_q ? QN : KN;
         float ss = 0;
@@ -1318,9 +1355,52 @@ kernel void attention_prep(
         device float* dst = Qo + (ulong)s * qd + h * hd;
         for (uint v = 0; v < per; v++) dst[v * 32 + lane] = y[v];
     } else {
-        device kv_t* dst = KC + kv_row(T, params[8], pos + s) * kvd + (h - nh) * hd;
+        device kv_t* dst = KC + kv_row(T, sh, pos + s) * kvd + (h - nh) * hd;
         for (uint v = 0; v < per; v++) kv_st(dst + v * 32 + lane, y[v]);
     }
+}
+
+kernel void attention_prep(
+    device const float* QKV [[buffer(0)]],
+    device const float* QN [[buffer(1)]],
+    device const float* KN [[buffer(2)]],
+    device const float* COS [[buffer(3)]],
+    device const float* SIN [[buffer(4)]],
+    device float* Qo [[buffer(5)]],
+    device kv_t* KC [[buffer(6)]],
+    device kv_t* VC [[buffer(7)]],
+    device const uint* params [[buffer(8)]],  // [seq, nh, nkv, hd, pos, eps bits, has_qn, has_kn, page shift]
+    device const uint* T [[buffer(9)]],       // block table (paged caches)
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    attn_prep_one(QKV, QN, KN, COS, SIN, Qo, KC, VC, T, params[1], params[2], params[3],
+        params[4], as_type<float>(params[5]), params[6] != 0, params[7] != 0, params[8],
+        tg.y, tg.x, lane);
+}
+
+// Batched decode: row `tg.y` is one token at its own position, with its own block table.
+kernel void attention_prep_rows(
+    device const float* QKV [[buffer(0)]],
+    device const float* QN [[buffer(1)]],
+    device const float* KN [[buffer(2)]],
+    device const float* COS [[buffer(3)]],
+    device const float* SIN [[buffer(4)]],
+    device float* Qo [[buffer(5)]],
+    device kv_t* KC [[buffer(6)]],
+    device kv_t* VC [[buffer(7)]],
+    device const uint* params [[buffer(8)]],  // [_, nh, nkv, hd, _, eps bits, has_qn, has_kn, page shift]
+    device const uint* TB [[buffer(9)]],      // every row's block table, end to end
+    device const uint* OFF [[buffer(10)]],    // each row's offset into TB
+    device const uint* POS [[buffer(11)]],    // each row's position
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    uint r = tg.y, nh = params[1], nkv = params[2], hd = params[3];
+    uint row = (nh + 2 * nkv) * hd;
+    attn_prep_one(QKV + (ulong)r * row, QN, KN, COS, SIN, Qo + (ulong)r * nh * hd, KC, VC,
+        TB + OFF[r], nh, nkv, hd, POS[r], as_type<float>(params[5]), params[6] != 0,
+        params[7] != 0, params[8], 0, tg.x, lane);
 }
 "#;
 
