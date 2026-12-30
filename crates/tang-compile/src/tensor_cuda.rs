@@ -896,8 +896,18 @@ impl TensorGraph {
         }
         let epi = red_node != root;
         if epi {
-            self.epilogue_read(c, red_node)?;
+            let forms = self.epilogue_read(c, red_node)?;
             if c.points().len() != rc.points().len() {
+                return None;
+            }
+            // the kernel walks the reduction's points and writes each at the
+            // same index of the epilogue: only right when the epilogue reads
+            // the accumulator at its own point (a relayout can leave a
+            // transposed read; that one keeps the transpiled kernel)
+            let same_point = forms.iter().enumerate().all(|(d, f)| {
+                f.offset == 0 && f.coefs.iter().enumerate().all(|(k, &x)| x == (k == d) as i64)
+            });
+            if !same_point {
                 return None;
             }
         }
