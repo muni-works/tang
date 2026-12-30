@@ -55,6 +55,7 @@ mod parameter;
 pub mod pinn;
 mod rng;
 mod scheduler;
+pub mod spin;
 mod trainer;
 
 pub use ctc::{
@@ -78,6 +79,11 @@ pub use parameter::Parameter;
 pub use rng::Rng;
 pub use scheduler::{
     ConstantLr, CosineAnnealingLr, Scheduler, StepLr, WarmupCosine, WarmupStableDecay,
+};
+pub use spin::{
+    plane_rotor,
+    cayley_apply_vec, cayley_backward_vec, cayley_rotor_with_inv, newton_schulz_reproject,
+    SpinBlock, TernaryPinChain,
 };
 pub use trainer::LossFn;
 // Trainer now takes a scalar type parameter: Trainer<'a, S, M, O>

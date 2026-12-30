@@ -316,6 +316,9 @@ pub mod ir_precision;
 
 /// Whole-model compilation: N blocks, loss, backward and AdamW as one graph.
 pub mod ir_model;
+/// A batched character-level LM (SpinBlock stack or RoPE transformer) with
+/// its backward and Adam as one graph.
+pub mod ir_spin;
 
 pub mod ir_gpu {
     use tang::Scalar;

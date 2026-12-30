@@ -251,7 +251,15 @@ pub fn compile_with_barriers(
     let (g, outs) = g.merge_siblings(&outs);
     let (g, outs) = g.relayout(&outs);
     let (g, outs) = g.merge_reduce_dims(&outs);
-    let (mut g, mut outs) = g.split_reduce_dims(&outs);
+    let (g, outs) = g.split_reduce_dims(&outs);
+    // the split-K rule, opt-in (`TANG_SPLIT_K=1`): no gain measured at 125M,
+    // the weight gradients already run as mma tiles
+    let (mut g, mut outs) = if std::env::var("TANG_SPLIT_K").ok().as_deref() != Some("1") {
+        (g, outs)
+    } else {
+        let min = std::env::var("TANG_SPLIT_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
+        g.split_long_sums(&outs, min)
+    };
     g.schedule_auto(&outs);
     outs.truncate(outputs.len());
     (g, outs)

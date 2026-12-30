@@ -40,3 +40,6 @@ approx = "0.5"
 
 [[example]]
 name = "smollm"
+
+[[example]]
+name = "spin_falsifier"
