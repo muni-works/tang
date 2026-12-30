@@ -629,6 +629,16 @@ impl Ctx<'_> {
                 let mut space: Vec<Sym> = coords[..k].to_vec();
                 space.extend(red_vars.iter().map(|v| Sym::var(v)));
 
+                // this comp's lane split, taken before its args are expanded:
+                // a nested reduction among them would otherwise consume it
+                // and leave every lane summing the whole range
+                let lanes = match self.load_lanes {
+                    Some((node, l)) if node == j => {
+                        self.load_lanes = None;
+                        if c.red.len() == 1 && c.monoid.is_some() { l } else { 1 }
+                    }
+                    _ => 1,
+                };
                 let mut inner = String::new();
                 let arg_vals = self.arg_values(&mut inner, c, &space);
                 let body =
@@ -644,11 +654,6 @@ impl Ctx<'_> {
                     return Val::Arr(format!("v{n}"));
                 };
                 writeln!(out, "var acc{n} = array<f32, {w}>({});", identity(m)).unwrap();
-                let lanes = match self.load_lanes {
-                    Some((node, l)) if node == j && c.red.len() == 1 => l,
-                    _ => 1,
-                };
-                self.load_lanes = None;
                 for (v, ext) in red_vars.iter().zip(fixed(&c.red)) {
                     if lanes > 1 {
                         writeln!(

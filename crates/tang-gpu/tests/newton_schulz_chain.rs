@@ -84,8 +84,8 @@ fn detached_newton_schulz_with_backward_matches_the_interpreter() {
         return;
     };
     // the fused native reduction is the CUDA lowering's
-    if !rt.name().contains("Cuda") {
-        eprintln!("skipped: {} is not the CUDA backend", rt.name());
+    if !matches!(rt.kind(), tang_gpu::program::BackendKind::Cuda) {
+        eprintln!("skipped: {:?} is not the CUDA backend", rt.kind());
         return;
     }
     let (f, n, b) = (2usize, 8usize, 3usize);
