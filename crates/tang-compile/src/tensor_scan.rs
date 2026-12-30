@@ -39,6 +39,26 @@ use std::fmt::Write;
 use super::wgsl::{load, store, WgslKernel};
 use super::*;
 
+/// The scan rule's chunk length for a dense real affine scan of `t` steps,
+/// or `None` to build it as one sequential scan: scans of at least
+/// `TANG_SCAN_CHUNK_MIN` (default 256) steps, in chunks of the divisor of
+/// `t` nearest √t (`TANG_SCAN_CHUNK=<len>` sets it, `0` turns the rule off).
+fn scan_chunk(t: usize) -> Option<usize> {
+    let min: usize = std::env::var("TANG_SCAN_CHUNK_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    let fixed: Option<usize> = std::env::var("TANG_SCAN_CHUNK").ok().and_then(|v| v.parse().ok());
+    if fixed == Some(0) || t < min.max(4) {
+        return None;
+    }
+    let len = match fixed {
+        Some(l) => l,
+        None => {
+            let r = (t as f64).sqrt().round() as usize;
+            (1..=t).filter(|l| t % l == 0).min_by_key(|&l| l.abs_diff(r))?
+        }
+    };
+    (len > 1 && len < t && t % len == 0).then_some(len)
+}
+
 /// Which inputs of an affine [`Scan`] its `A` and `U` were built from:
 /// `A_t = α_t·(I − [delta]·β_t·k_t·k_tᵀ)`, `U_t = β_t·k_t·v_tᵀ`, with
 /// `α`, `β` (shape `[P…]`) 1 when absent. Indices into
@@ -572,6 +592,13 @@ impl TensorGraph {
                 if bands.is_some() { " (banded)" } else { "" }
             ));
         }
+        // the scan rule: a long dense real scan is built in chunked form
+        // (parallel over chunks, log-free depth 2·√T instead of T)
+        if ring == Semiring::Real && bands.is_none() && form.is_none() && !exclusive {
+            if let Some(len) = su[dim].fixed().and_then(scan_chunk) {
+                return self.chunked_affine(inputs[0], inputs[1], dim, reverse, len);
+            }
+        }
         Ok(self.push_scan(
             Scan {
                 inputs,
@@ -582,6 +609,157 @@ impl TensorGraph {
             },
             su,
         ))
+    }
+
+    /// `S_t = A_t·S_{t−1} + U_t` along `dim` in chunks of `len` steps (the
+    /// scan rule): with `t = c·len + s`,
+    ///
+    /// 1. inside every chunk, in parallel over chunks: the prefix products
+    ///    `L[c, s] = A[c, s]···A[c, 0]` and the local states `Sₗ[c, s]`
+    ///    (the scan from a zero state at the chunk's start);
+    /// 2. across chunks, an exclusive scan of the chunk ends:
+    ///    `K[c] = L[c−1, end]·K[c−1] + Sₗ[c−1, end]`, the state entering chunk `c`;
+    /// 3. `S[c, s] = Sₗ[c, s] + L[c, s]·K[c]`, a batched matmul.
+    ///
+    /// Reverse scans mirror it (chunks start at their last step). Exactly
+    /// the same recurrence in exact arithmetic; the backward is derived
+    /// from these nodes like any other.
+    fn chunked_affine(
+        &mut self,
+        a: TensorId,
+        u: TensorId,
+        dim: usize,
+        reverse: bool,
+        len: usize,
+    ) -> Result<TensorId, ShapeError> {
+        let (sa, su) = (self.shape(a).to_vec(), self.shape(u).to_vec());
+        let t = su[dim].fixed().expect("fixed scan length");
+        let c = t / len;
+        let split = |sh: &[Dim]| -> Vec<Dim> {
+            let mut v = sh[..dim].to_vec();
+            v.extend([Dim::Fixed(c), Dim::Fixed(len)]);
+            v.extend_from_slice(&sh[dim + 1..]);
+            v
+        };
+        let (sa2, su2) = (split(&sa), split(&su));
+        let r2 = su2.len();
+        let di = dim + 1;
+        let (start, end) = if reverse { (len - 1, 0) } else { (0, len - 1) };
+        let a2 = self.reshape(a, &sa2)?;
+        let u2 = self.reshape(u, &su2)?;
+        // the seed of the prefix products: A at the chunk's first step, else 0
+        let it = self.iota(&sa2, di);
+        let seed = self.comp(
+            &sa2,
+            &[] as &[Dim],
+            vec![
+                Arg {
+                    src: a2,
+                    view: View::identity(r2, r2),
+                },
+                Arg {
+                    src: it,
+                    view: View::identity(r2, r2),
+                },
+            ],
+            None,
+            |x| {
+                let off = x[1] - ExprId::from_f64(start as f64);
+                let at_start = ExprId::from_f64(0.25) - off * off;
+                vec![tang_expr::with_graph(|eg| eg.select(at_start, x[0], ExprId::ZERO))]
+            },
+        )?;
+        let lp = self.linear_scan(a2, seed, di, false, reverse)?;
+        let sl = self.linear_scan(a2, u2, di, false, reverse)?;
+        // each chunk's last step (`[…, c, …]`: the split dim dropped)
+        let pick_end = |g: &mut Self, x: TensorId| -> Result<TensorId, ShapeError> {
+            let sh = g.shape(x).to_vec();
+            let mut out = sh.clone();
+            out.remove(di);
+            let rank = out.len();
+            let forms = (0..sh.len())
+                .map(|d| match d.cmp(&di) {
+                    std::cmp::Ordering::Less => Form::unit(rank, d),
+                    std::cmp::Ordering::Equal => Form::constant(rank, end as i64),
+                    std::cmp::Ordering::Greater => Form::unit(rank, d - 1),
+                })
+                .collect();
+            g.comp(
+                &out,
+                &[] as &[Dim],
+                vec![Arg {
+                    src: x,
+                    view: View {
+                        forms,
+                        guard: false,
+                        gather: None,
+                    },
+                }],
+                None,
+                |x| vec![x[0]],
+            )
+        };
+        let pc = pick_end(self, lp)?;
+        let ec = pick_end(self, sl)?;
+        let k = self.linear_scan(pc, ec, dim, true, reverse)?;
+        // L[c, s]·K[c] over su2's space plus the contracted row q (coord r2)
+        let n = sa[sa.len() - 1];
+        let lp_forms: Vec<Form> = (0..r2 - 1)
+            .map(|d| Form::unit(r2 + 1, d))
+            .chain([Form::unit(r2 + 1, r2)])
+            .collect();
+        let k_rank = r2 - 1;
+        let k_forms: Vec<Form> = (0..k_rank)
+            .map(|d| {
+                if d == k_rank - 2 {
+                    Form::unit(r2 + 1, r2)
+                } else if d == k_rank - 1 {
+                    Form::unit(r2 + 1, r2 - 1)
+                } else if d < di {
+                    Form::unit(r2 + 1, d)
+                } else {
+                    Form::unit(r2 + 1, d + 1)
+                }
+            })
+            .collect();
+        let view = |forms| View {
+            forms,
+            guard: false,
+            gather: None,
+        };
+        let carry = self.comp(
+            &su2,
+            &[n],
+            vec![
+                Arg {
+                    src: lp,
+                    view: view(lp_forms),
+                },
+                Arg {
+                    src: k,
+                    view: view(k_forms),
+                },
+            ],
+            Some(Monoid::sum()),
+            |x| vec![x[0] * x[1]],
+        )?;
+        let s2 = self.comp(
+            &su2,
+            &[] as &[Dim],
+            vec![
+                Arg {
+                    src: sl,
+                    view: View::identity(r2, r2),
+                },
+                Arg {
+                    src: carry,
+                    view: View::identity(r2, r2),
+                },
+            ],
+            None,
+            |x| vec![x[0] + x[1]],
+        )?;
+        self.reshape(s2, &su)
     }
 
     /// The delta-rule state scan along `dim`: `S_t = α_t·(I −
@@ -1706,6 +1884,41 @@ mod tests {
         check_grads(&g, y, &[x], 1e-5);
     }
 
+    /// The scan rule: the chunked form equals the sequential scan, values
+    /// and gradients, both directions, chunk dim in the middle of the shape.
+    #[test]
+    fn chunked_scan_is_the_scan() {
+        let (h, tn, f, n, m) = (2, 24, 2, 3, 2);
+        let a = rand_like(h * tn * f * n * n, 3, 0.5);
+        let u = rand_like(h * tn * f * n * m, 4, 1.0);
+        let dy = rand_like(h * tn * f * n * m, 5, 1.0);
+        for rev in [false, true] {
+            for len in [4, 6] {
+                let run = |chunked: bool| {
+                    let mut g = TensorGraph::new();
+                    let ai = g.input(&[h, tn, f, n, n]);
+                    let ui = g.input(&[h, tn, f, n, m]);
+                    let wi = g.input(&[h, tn, f, n, m]);
+                    let s = if chunked {
+                        g.chunked_affine(ai, ui, 1, rev, len).unwrap()
+                    } else {
+                        g.linear_scan(ai, ui, 1, false, rev).unwrap()
+                    };
+                    assert_eq!(chunked, g.scan_at(s).is_none());
+                    let prod = g.map(&[s, wi], |x| x[0] * x[1]).unwrap();
+                    let flat = g.reshape(prod, &[h * tn * f * n * m]).unwrap();
+                    let loss = g.reduce(flat, 0, Monoid::sum()).unwrap();
+                    let gr = g.backward(loss, &[ai, ui]).unwrap();
+                    g.eval(&[a.clone(), u.clone(), dy.clone()], &[s, gr[0], gr[1]])
+                };
+                let (want, got) = (run(false), run(true));
+                for (w, g) in want.iter().zip(&got) {
+                    close(g, w, 1e-11);
+                }
+            }
+        }
+    }
+
     fn rand_like(n: usize, seed: u64, scale: f64) -> Vec<f64> {
         let mut s = seed
             .wrapping_mul(6364136223846793005)
@@ -2233,7 +2446,11 @@ mod tests {
                 .join("\n//----\n")
         };
         assert_eq!(fnv(&cat(&g.to_wgsl(&outs).kernels)), 0xa708c4381058eff8);
-        assert_eq!(fnv(&cat(&g.to_cuda(&outs).kernels)), 0x13f2b5c9a82d1b89);
+        // CUDA now lowers reductions and pointwise maps to the native
+        // warp-shuffle / direct-load kernels (`cuda_reduction_kernel`,
+        // `cuda_map_group_source`): the golden moved from
+        // 0x13f2b5c9a82d1b89 (main) and 0x37f63f5749abac81.
+        assert_eq!(fnv(&cat(&g.to_cuda(&outs).kernels)), 0x431241ee8b7873c5);
         assert!(g.chunked_scan_plan(o).is_some());
     }
 

@@ -872,6 +872,12 @@ pub enum Stage {
     Gemv,
 }
 
+/// Longest reduction (terms per point) [`TensorGraph::schedule_inline`]
+/// inlines under a reducing consumer; `TANG_INLINE_RED_MAX` overrides.
+fn inline_red_max() -> usize {
+    std::env::var("TANG_INLINE_RED_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
 /// Reduce dims the tiled emitter handles: one chunked axis (the largest)
 /// plus small inner axes looped inside each chunk step — a conv's
 /// `(c, k)`, a polyphase upsample's `(j, c)`. The inner product bounds
@@ -1757,6 +1763,30 @@ impl TensorGraph {
         found
     }
 
+    /// Whether the kernel of `root` evaluates a gathered read: `root` or a
+    /// comp it expands in place (`inlined(p)`, through reshapes) has a
+    /// gather arg.
+    pub(crate) fn inlines_gather(&self, root: usize, inlined: &dyn Fn(usize) -> bool) -> bool {
+        let mut seen = vec![false; self.nodes.len()];
+        let mut stack = vec![root];
+        while let Some(j) = stack.pop() {
+            if std::mem::replace(&mut seen[j], true) {
+                continue;
+            }
+            let Some(c) = self.comp_at(j) else { continue };
+            if c.has_gather() {
+                return true;
+            }
+            for a in &c.args {
+                let p = self.storage(a.src).n();
+                if inlined(p) {
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    }
+
     /// Live, non-inlined comps: the buffers a backend would allocate.
     pub fn materialized(&self, outputs: &[TensorId]) -> Vec<(TensorId, Vec<Dim>)> {
         let live = self.live(outputs);
@@ -1811,7 +1841,8 @@ impl TensorGraph {
         let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
         // a map read through a reshape stays materialized unless every
         // such reshape is affine (see `View::through_reshape`), in which
-        // case the reshape dissolves into the reader's view
+        // case the reshape dissolves into the reader's view. Reshapes
+        // chain: each link counts against the map at the chain's base
         let reshaped: Vec<bool> = {
             let mut r = vec![false; n];
             for i in 0..n {
@@ -1821,7 +1852,7 @@ impl TensorGraph {
                         .through_reshape(&self.nodes[i].shape, &self.nodes[src.n()].shape)
                         .is_some();
                     if !affine || is_output(i) {
-                        r[src.n()] = true;
+                        r[self.storage(src).n()] = true;
                     }
                 }
             }
@@ -1871,15 +1902,21 @@ impl TensorGraph {
             if let Op::Scan(sc) = &self.nodes[i].op {
                 for t in &sc.inputs {
                     op_read[t.n()] = true;
+                    // through a reshape too: the reshape would dissolve
+                    // with the inlined map and leave the scan no buffer
+                    op_read[self.storage(*t).n()] = true;
                 }
             }
         }
-        // a map read through a guarded view must stay materialized
+        // a map read through a guarded view must stay materialized, also
+        // when the read goes through a reshape of it (the reshape would
+        // dissolve with the inlined map and leave the reader no source)
         let mut guarded = vec![false; n];
         for i in (0..n).filter(|&i| live[i]) {
             if let Some(c) = self.comp_at(i) {
                 for a in c.args.iter().filter(|a| a.view.guard) {
                     guarded[a.src.n()] = true;
+                    guarded[self.storage(a.src).n()] = true;
                 }
             }
         }
@@ -1910,9 +1947,10 @@ impl TensorGraph {
             n_inputs: self.n_inputs,
         };
         let mut remap: Vec<Option<usize>> = vec![None; n];
-        // an affine reshape of an inlined map dissolves into its readers
+        // an affine reshape of an inlined map dissolves into its readers,
+        // and so does every reshape stacked on it
         let dissolved = |i: usize| match self.nodes[i].op {
-            Op::Reshape(src) => inline[src.n()],
+            Op::Reshape(src) => inline[self.storage(src).n()],
             _ => false,
         };
         for i in (0..n).filter(|&i| live[i] && !inline[i] && !dissolved(i)) {
@@ -2120,9 +2158,10 @@ impl TensorGraph {
     ) -> ExprId {
         let p = arg.src.n();
         // an affine reshape of an inlineable map: read the map directly
-        // (not under a guard: its bounds are the reshape's shape)
+        // (not under a guard: its bounds are the reshape's shape); a chain
+        // of reshapes is walked one link per call
         if let Op::Reshape(src) = self.nodes[p].op {
-            if inline[src.n()] && !arg.view.guard {
+            if inline[self.storage(src).n()] && !arg.view.guard {
                 if let Some(view) = arg
                     .view
                     .through_reshape(&self.nodes[p].shape, &self.nodes[src.n()].shape)
@@ -2221,7 +2260,10 @@ impl TensorGraph {
             .collect();
         let via_m = Self::canon(&mc.body, mc.body_outs[0], &m_args, &space);
         let direct = Self::canon(&c.body, s, &c.args, &space);
-        (via_m == direct).then_some(direct)
+        // the group key is `s` in the max's own coordinates: members that
+        // iterate the same rows in another dim order (`Σ_j p[b,h,i,j]` and
+        // `Σ_j p[b,h,i,j]·v[b,j,h,c]` laid out as `[b,i,h,c]`) share it
+        (via_m == direct).then(|| Self::canon(&mc.body, mc.body_outs[0], &mc.args, &mc.space()))
     }
 
     /// Rewrite `m = max_j s` and every `Σ_j g·exp(s − m)` over the same
@@ -2585,12 +2627,23 @@ impl TensorGraph {
                             (Some(a), Some(b)) => a.width == b.width && a.kind() == b.kind(),
                             _ => false,
                         };
-                    consumer_reduces[p] = (c.monoid.is_some() && !refold) || as_epilogue;
+                    // a long reduction inlined under a reduction runs as a
+                    // serial loop per consumer term, off the tensor cores
+                    // (and once per tuple part): a matmul dX feeding a norm
+                    // weight's Σ_t took 75 ms instead of ~0.1 ms
+                    let long_inner = c.monoid.is_some()
+                        && self.comp_at(p).is_some_and(|pc| {
+                            pc.monoid.is_some() && (numel(&pc.red) >= inline_red_max() || pc.tuple > 1)
+                        });
+                    consumer_reduces[p] = (c.monoid.is_some() && !refold && !long_inner) || as_epilogue;
                 }
             }
         }
         for i in 0..n {
             let Some(c) = self.comp_at(i) else { continue };
+            if c.monoid.is_none() && c.tuple > 0 {
+                continue;
+            }
             if live[i]
                 && uses[i] == 1
                 && !is_output(i)
@@ -2760,7 +2813,9 @@ impl TensorGraph {
             let c = self.comp_at(self.tiled_reduction(i).unwrap()).unwrap();
             // tiles stage affine operand regions: a gathered read gets the
             // split (or one thread per point), never a tile
-            if c.has_gather() || self.comp_at(i).unwrap().has_gather() {
+            // (anywhere in what the kernel inlines: the tile emitter expands
+            // inlined comps with affine coords only)
+            if self.inlines_gather(i, &|p| self.nodes[p].inline) {
                 if numel(c.points()) < MANY_POINTS && c.width() <= 8 {
                     self.nodes[i].split = 256;
                 }
@@ -2780,6 +2835,7 @@ impl TensorGraph {
                         .filter(|a| !a.view.depends_on(lane) && recomputable[a.src.n()])
                         .map(|a| a.src.n())
                         .filter(|&p| !is_output(p) && !scan_input[p] && self.comp_at(p).is_some())
+                        .filter(|&p| !self.inlines_gather(p, &|q| self.nodes[q].inline))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -2821,6 +2877,122 @@ impl TensorGraph {
                 self.unfuse_heavy_epilogue(i);
             }
         }
+        self.inline_staged_maps(outputs);
+    }
+
+    /// A big pointwise map whose every reader is a tiled reduction is
+    /// recomputed at the reader's staged operand instead of being written
+    /// to a buffer and re-read (possibly through a relayout transpose):
+    /// the SwiGLU activation read by both the down projection and the
+    /// weight gradient. `schedule_inline` only inlines single-use maps;
+    /// this extends the same rule to multi-use maps that only feed tiles.
+    fn inline_staged_maps(&mut self, outputs: &[TensorId]) {
+        if std::env::var("TANG_STAGED_MAP").ok().as_deref() == Some("0") {
+            return;
+        }
+        const BIG: usize = 1 << 15;
+        let live = self.live(outputs);
+        let scan_input = self.scan_inputs(&live);
+        let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
+        let n = self.nodes.len();
+        let mut readers: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut pinned = vec![false; n];
+        for i in (0..n).filter(|&i| live[i]) {
+            match &self.nodes[i].op {
+                Op::Comp(c) => {
+                    for a in &c.args {
+                        readers[a.src.n()].push(i);
+                    }
+                }
+                Op::Reshape(src) => pinned[src.n()] = true,
+                Op::Scan(s) => s.inputs.iter().for_each(|t| pinned[t.n()] = true),
+                Op::Operator(o) => o.inputs.iter().for_each(|t| pinned[t.n()] = true),
+                _ => {}
+            }
+        }
+        let plain = |v: &View| !v.guard && !v.is_gather();
+        fn buffer_or_iota(g: &TensorGraph, src: TensorId) -> bool {
+            matches!(g.nodes[src.n()].op, Op::Iota(_)) || !g.nodes[src.n()].inline
+        }
+        let cand: Vec<usize> = (0..n)
+            .filter(|&p| {
+                live[p]
+                    && !pinned[p]
+                    && !is_output(p)
+                    && !scan_input[p]
+                    && !readers[p].is_empty()
+            })
+            .collect();
+        for p in cand {
+            if self.nodes[p].inline || self.nodes[p].detach {
+                continue;
+            }
+            let Some(pc) = self.comp_at(p) else { continue };
+            if pc.monoid.is_some()
+                || !pc.red.is_empty()
+                || pc.tuple != 0
+                || pc.width() != 1
+                || pc.has_gather()
+                || numel(pc.points()) < BIG
+            {
+                continue;
+            }
+            // only direct buffer/iota reads: the tile staging recomputes
+            // the map's body from its bound buffers, not a chain of
+            // inlined maps (`bilinear_tile`'s is_map)
+            // recomputing a transcendental body once per reader tile costs
+            // far more than the buffer it replaces: only cheap element-wise
+            // maps (adds, selects, scales) are worth staging
+            let cheap_body = pc.body.nodes_slice().len() <= 24
+                && !pc.body.nodes_slice().iter().any(|n| {
+                    matches!(
+                        n,
+                        tang_expr::Node::Exp2(_)
+                            | tang_expr::Node::Log2(_)
+                            | tang_expr::Node::Sqrt(_)
+                            | tang_expr::Node::Sin(_)
+                            | tang_expr::Node::Atan2(..)
+                    )
+                });
+            let ok_args = pc.args.iter().all(|s| {
+                plain(&s.view) && buffer_or_iota(self, s.src)
+            });
+            if !ok_args {
+                continue;
+            }
+            // a staged map is recomputed once per output tile of its
+            // reader along the axis orthogonal to the map's own points:
+            // allow it only while the reader's output is not much bigger
+            // than the map (a logits matmul of 40960 columns reading a
+            // 512-wide norm would recompute it 640 times)
+            const RECOMPUTE: usize = 16;
+            let p_size = numel(&self.nodes[p].shape).max(1);
+            // a reader that is itself a pointwise map of the same space only
+            // recomputes each element once (a chain link): inlining the
+            // producer into it drops a whole buffer pass and launch
+            let map_reader = |c: &Comp| {
+                c.monoid.is_none()
+                    && c.red.is_empty()
+                    && c.tuple == 0
+                    && c.width() == 1
+                    && numel(c.points()) <= p_size
+            };
+            let ok_readers = readers[p].iter().all(|&r| {
+                let rc = self.comp_at(r);
+                rc.is_some_and(|c| {
+                    self.nodes[r].host.is_none()
+                        && ((c.monoid.is_some()
+                            && cheap_body
+                            && self.nodes[r].tile.0 > 0
+                            && numel(&self.nodes[r].shape) <= RECOMPUTE * p_size)
+                            || map_reader(c))
+                        && c.args.iter().any(|a| a.src.n() == p && plain(&a.view))
+                })
+            });
+            if ok_readers {
+                self.nodes[p].inline = true;
+            }
+        }
     }
 
     /// Schedule: nest short contractions in the tiles that read them.
@@ -2846,6 +3018,9 @@ impl TensorGraph {
     }
 
     fn nest_contractions(&mut self, outputs: &[TensorId], scalar: bool) {
+        if !scalar && std::env::var_os("TANG_NO_NEST").is_some() {
+            return;
+        }
         let mut nested: Vec<usize> = Vec::new();
         let live = self.live(outputs);
         let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
@@ -3241,7 +3416,7 @@ impl TensorGraph {
                 subgroup: false,
                 frag_cfg: [0; 4],
                 host: None,
-                precision: Precision::default(),
+                precision: self.nodes[i].precision,
                 op: Op::Comp(inner),
             });
             // outer: a map folding the nf partial states with the monoid's
@@ -3647,6 +3822,38 @@ impl TensorGraph {
     }
 
     /// Whether node `a` reads `b`, directly or transitively.
+    /// Whether the graph of `live` nodes stays acyclic with every node `i`
+    /// replaced by `class[i]` (nodes of one class merged into one).
+    fn quotient_acyclic(&self, class: &[usize], live: &[bool]) -> bool {
+        let n = self.nodes.len();
+        let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut indeg = vec![0usize; n];
+        let mut present = vec![false; n];
+        for i in (0..n).filter(|&i| live[i]) {
+            present[class[i]] = true;
+            for d in self.deps(i) {
+                let (a, b) = (class[d], class[i]);
+                if a == b {
+                    return false;
+                }
+                succ[a].push(b);
+                indeg[b] += 1;
+            }
+        }
+        let mut stack: Vec<usize> = (0..n).filter(|&c| present[c] && indeg[c] == 0).collect();
+        let mut seen = 0;
+        while let Some(c) = stack.pop() {
+            seen += 1;
+            for &b in &succ[c] {
+                indeg[b] -= 1;
+                if indeg[b] == 0 {
+                    stack.push(b);
+                }
+            }
+        }
+        seen == present.iter().filter(|&&p| p).count()
+    }
+
     fn depends_on(&self, a: usize, b: usize) -> bool {
         let mut seen = vec![false; self.nodes.len()];
         let mut stack = self.deps(a);
@@ -3736,6 +3943,8 @@ impl TensorGraph {
         // members that fit neither rule above, by shape key: they may
         // still share a recomputed read (see `recomputed_reads`)
         let mut loose: Vec<(String, usize)> = Vec::new();
+        // every candidate by its base key (for the transposed-read split)
+        let mut by_base: Vec<(String, usize)> = Vec::new();
         for i in (0..n).filter(|&i| live[i]) {
             let Some(c) = self.comp_at(i) else { continue };
             let Some(m) = &c.monoid else { continue };
@@ -3755,6 +3964,7 @@ impl TensorGraph {
             // the same readers, or a shared recomputed operand (then a
             // reader that is not a comp, a reshape, reads the member's
             // slot of the merged reduction through a copy)
+            by_base.push((base.clone(), i));
             let shared = c.args.iter().map(|a| a.src.n()).find(|&p| recomputed(p));
             if is_output(i)
                 || readers.is_empty()
@@ -3770,11 +3980,105 @@ impl TensorGraph {
                     None => format!("{readers:?}"),
                 }
             );
+            // a member may not depend on another (one comp cannot hold a
+            // value and something computed from it)
+            if groups.get(&key).is_some_and(|g| {
+                g.iter().any(|&m| self.depends_on(m, i) || self.depends_on(i, m))
+            }) {
+                loose.push((base, i));
+                continue;
+            }
             let g = groups.entry(key.clone()).or_insert_with(|| {
                 order.push(key);
                 Vec::new()
             });
             g.push(i);
+        }
+        // A same-readers group whose members recompute one big map at
+        // different coordinates (dQ = Σ_j dS(i,j)·K and dK = Σ_i dS(i,j)·Q,
+        // both read by the q/k projection's backward) shares no work: each
+        // term evaluates the map twice. Such a member leaves the group for
+        // the loose pool, where it can pair with a sibling that reads the
+        // map at its own coordinates (dK with dV: the flash backward's
+        // pair). `TANG_MERGE_TRANSPOSED=1`: the old grouping.
+        if std::env::var("TANG_MERGE_TRANSPOSED").ok().as_deref() != Some("1") {
+            // members of multi-member groups: not free to be a partner
+            let multi: Vec<usize> = order
+                .iter()
+                .filter(|k| groups[*k].len() > 1)
+                .flat_map(|k| groups[k].iter().copied())
+                .collect();
+            for key in &order {
+                let members = groups[key].clone();
+                if members.len() < 2 || key.starts_with("shared ") {
+                    continue;
+                }
+                let rr: Vec<Vec<(usize, View)>> =
+                    members.iter().map(|&i| self.recomputed_reads(i, &is_output)).collect();
+                let clash = |a: usize, b: usize| {
+                    let (ra, rb) = (&rr[a], &rr[b]);
+                    let common_node = ra.iter().any(|(p, _)| rb.iter().any(|(q, _)| p == q));
+                    let common_read = ra.iter().any(|r| rb.contains(r));
+                    common_node && !common_read
+                };
+                let base = key.rsplit_once('|').map(|(b, _)| b.to_string()).unwrap();
+                // only worth it when the member has a partner elsewhere that
+                // reads a clashing map at the member's own coordinates (dK's
+                // dV); without one the split only loses the shared tile
+                let partner = |k: usize, j: usize| {
+                    let clashing: Vec<&(usize, View)> = rr[k]
+                        .iter()
+                        .filter(|(p, v)| rr[j].iter().any(|(q, w)| p == q && v != w))
+                        .collect();
+                    by_base.iter().any(|(b, s)| {
+                        *b == base && !members.contains(s) && !multi.contains(s) && {
+                            let rs = self.recomputed_reads(*s, &is_output);
+                            clashing.iter().any(|r| rs.contains(r))
+                        }
+                    })
+                };
+                if std::env::var_os("TANG_MERGE_DEBUG").is_some() {
+                    for k in 0..members.len() {
+                        for j in 0..members.len() {
+                            if j != k && clash(j, k) {
+                                let cands: Vec<usize> = by_base.iter().filter(|(b, s)| *b == base && !members.contains(s)).map(|x| x.1).collect();
+                                eprintln!("merge_siblings: clash {} vs {} partner {} same-base others {:?}", members[k], members[j], partner(k, j), cands);
+                            }
+                        }
+                    }
+                }
+                let mut keep: Vec<usize> = Vec::new();
+                let mut out: Vec<usize> = Vec::new();
+                for k in 0..members.len() {
+                    match keep.iter().position(|&j| clash(j, k)) {
+                        Some(x) if partner(k, keep[x]) => out.push(k),
+                        // the earlier member is the one with the partner: it
+                        // leaves, this one takes its place
+                        Some(x) if partner(keep[x], k) => {
+                            out.push(keep[x]);
+                            keep[x] = k;
+                        }
+                        _ => keep.push(k),
+                    }
+                }
+                if out.is_empty() {
+                    continue;
+                }
+                if std::env::var_os("TANG_MERGE_DEBUG").is_some() {
+                    let sh = |i: usize| self.nodes[i].shape.iter().map(|d| d.n()).collect::<Vec<_>>();
+                    eprintln!(
+                        "merge_siblings: split {:?} -> keep {:?} out {:?} (shapes {:?})",
+                        members,
+                        keep.iter().map(|&k| members[k]).collect::<Vec<_>>(),
+                        out.iter().map(|&k| members[k]).collect::<Vec<_>>(),
+                        members.iter().map(|&i| sh(i)).collect::<Vec<_>>()
+                    );
+                }
+                for &k in &out {
+                    loose.push((base.clone(), members[k]));
+                }
+                *groups.get_mut(key).unwrap() = keep.iter().map(|&k| members[k]).collect();
+            }
         }
         // Groups of one may still merge with a loose member, and loose
         // members with each other, when they recompute a common read: the
@@ -3817,6 +4121,10 @@ impl TensorGraph {
                     .iter()
                     .all(|&m| !self.depends_on(m, loose[b].1) && !self.depends_on(loose[b].1, m));
                 if independent && reads[&loose[a].1].iter().any(|r| rb.contains(r)) {
+                    if std::env::var_os("TANG_MERGE_DEBUG").is_some() {
+                        let shared: Vec<usize> = reads[&loose[a].1].iter().filter(|r| rb.contains(r)).map(|r| r.0).collect();
+                        eprintln!("merge_siblings: {} + {} share {shared:?}", loose[a].1, loose[b].1);
+                    }
                     taken[b] = true;
                     members.push(loose[b].1);
                 }
@@ -3836,11 +4144,30 @@ impl TensorGraph {
             order.push(key.clone());
             groups.insert(key, members);
         }
+        // Accept groups one by one while the graph with every accepted group
+        // contracted to one node stays acyclic: two groups that are each
+        // fine alone can still need each other (a1 -> b2 and b1 -> a2).
+        let mut class: Vec<usize> = (0..n).collect();
+        let mut accepted: Vec<Vec<usize>> = Vec::new();
+        for key in &order {
+            for members in groups[key].chunks(MAX_GROUP).filter(|m| m.len() > 1) {
+                let mut trial = class.clone();
+                for &m in members {
+                    trial[m] = members[0];
+                }
+                if self.quotient_acyclic(&trial, &live) {
+                    class = trial;
+                    accepted.push(members.to_vec());
+                } else if std::env::var_os("TANG_MERGE_DEBUG").is_some() {
+                    eprintln!("merge_siblings: {members:?} rejected (would close a cycle)");
+                }
+            }
+        }
         let mut g = self.clone();
         // member -> (merged node, slot)
         let mut slot_of: Vec<Option<(usize, usize)>> = vec![None; n];
-        for key in &order {
-            for members in groups[key].chunks(MAX_GROUP).filter(|m| m.len() > 1) {
+        {
+            for members in accepted.iter().map(|m| &m[..]) {
                 let first = self.comp_at(members[0]).unwrap();
                 let k = members.len();
                 let mut args: Vec<Arg> = Vec::new();
@@ -3968,6 +4295,39 @@ impl TensorGraph {
         let mut g = self.clone();
         g.split_reduction_in_place(t, parts)?;
         Ok(g.eliminate_dead(outputs))
+    }
+
+    /// The split-K rule: every long sum over few points — at least
+    /// `min_terms` terms (`TANG_SPLIT_MIN`, default 1024) and at most 64 Ki
+    /// points, such as a weight gradient reduced over batch × time — is cut
+    /// into `parts` partial sums over slices of its first reduce dim plus a
+    /// short combine ([`split_reduction`](Self::split_reduction)), so its
+    /// kernel has `parts` times the thread groups. `parts` is the largest of
+    /// 16, 8, 4, 2 dividing that dim. Only the order of the additions
+    /// changes. Returns the graph and `outputs` in it.
+    pub fn split_long_sums(&self, outputs: &[TensorId], min_terms: usize) -> (TensorGraph, Vec<TensorId>) {
+        let mut g = self.clone();
+        let n0 = g.nodes.len();
+        let mut cut = 0;
+        for i in 0..n0 {
+            let Some(c) = g.comp_at(i) else { continue };
+            let Some(first) = c.red.first().and_then(|d| d.fixed()) else { continue };
+            let terms: Option<usize> = c.red.iter().map(|d| d.fixed()).product();
+            let points: Option<usize> = c.out.iter().map(|d| d.fixed()).product();
+            let (Some(terms), Some(points)) = (terms, points) else { continue };
+            let sum = c.monoid.as_ref().map(Monoid::kind) == Some(MonoidKind::Sum);
+            if !sum || terms < min_terms || points > 1 << 16 || c.has_gather() || c.tuple > 1 {
+                continue;
+            }
+            let Some(parts) = [16, 8, 4, 2].into_iter().find(|p| first % p == 0) else { continue };
+            if g.split_reduction_in_place(TensorId(i as u32), parts).is_ok() {
+                cut += 1;
+            }
+        }
+        if cut == 0 {
+            return (g, outputs.to_vec());
+        }
+        g.eliminate_dead(outputs)
     }
 
     /// [`TensorGraph::split_reduction`] without the reordering: the
@@ -5240,6 +5600,29 @@ mod tests {
         );
     }
 
+    /// The split-K rule: a weight-gradient-shaped sum over a long batch
+    /// axis is cut (values kept); a short one and a wide one are left.
+    #[test]
+    fn split_long_sums_cuts_only_long_narrow_sums() {
+        let (n, d) = (2048, 3);
+        let mut g = TensorGraph::new();
+        let x = g.input(&[n, d]);
+        let y = g.input(&[n, d]);
+        let xy = g.map(&[x, y], |v| v[0] * v[1]).unwrap();
+        let dw = g.reduce(xy, 0, Monoid::sum()).unwrap();
+        let short = g.reduce(xy, 1, Monoid::sum()).unwrap();
+        let outs = [dw, short];
+        let inputs = [ramp(n * d, 0.001, -1.0), ramp(n * d, 0.002, 0.5)];
+        let want = g.eval(&inputs, &outs);
+        let (sg, so) = g.split_long_sums(&outs, 1024);
+        assert_eq!(sg.count_comps(&so), g.count_comps(&outs) + 1);
+        let got = sg.eval(&inputs, &so);
+        close(&got[0], &want[0]);
+        close(&got[1], &want[1]);
+        let (_, so2) = g.split_long_sums(&outs, 4096);
+        assert_eq!(so2, outs.to_vec());
+    }
+
     /// Split-K, one launch: decode attention (1 query row, 64 keys), a
     /// long-K matmul and an argmax all split into 2…16 chunks and fold
     /// back with their own monoid; readers of the split node are untouched.
@@ -6200,6 +6583,198 @@ mod tests {
     }
 
     #[test]
+    fn guarded_read_of_a_reshaped_map_stays_materialized() {
+        // y[i, j, q] = m[i, j, 1 − q] read through an affine reshape of the map
+        // m: the reshape must not dissolve with m (the read is guarded)
+        let mut g = TensorGraph::new();
+        let x = g.input(&[6, 2]);
+        let m = g.map(&[x], |v| v[0] + ExprId::from_f64(1.0)).unwrap();
+        let r = g.reshape(m, &[3, 2, 2]).unwrap();
+        let flip = View {
+            forms: vec![
+                Form::unit(3, 0),
+                Form::unit(3, 1),
+                Form {
+                    coefs: vec![0, 0, -1],
+                    offset: 1,
+                },
+            ],
+            guard: true,
+            gather: None,
+        };
+        let args = vec![Arg { src: r, view: flip }];
+        let y = g.comp(&[3, 2, 2], &[], args, None, |v| vec![v[0]]).unwrap();
+        let xv = ramp(12, 0.5, -1.0);
+        let want: Vec<f64> = (0..12).map(|i| xv[i ^ 1] + 1.0).collect();
+        let (fg, outs) = g.substitute_maps_with(&[y], false);
+        close(&fg.eval(&[xv], &outs)[0], &want);
+    }
+
+    #[test]
+    fn a_kernel_that_inlines_a_gathered_read_is_not_tiled() {
+        // an embedding lookup inlined two comps below a matmul-shaped
+        // reduction: h = emb[tok], gate = (h·gain)·w1ᵀ, out = silu(gate)·w2ᵀ.
+        // The tile emitter expands inlined comps with affine coords only, so
+        // it read emb row 0 for every token.
+        let (b, t, d, ff, vocab) = (50, 2, 16, 32, 8);
+        let mut g = TensorGraph::new();
+        let tok = g.input(&[b, t]);
+        let emb = g.input(&[vocab, d]);
+        let gain = g.input(&[d]);
+        let w1 = g.input(&[ff, d]);
+        let w2 = g.input(&[d, ff]);
+        let h = g.gather(emb, 0, tok, false).unwrap();
+        let hn = g
+            .comp(
+                &[b, t, d],
+                &[],
+                vec![
+                    Arg { src: h, view: View::identity(3, 3) },
+                    Arg { src: gain, view: View::pick(3, &[Some(2)]) },
+                ],
+                None,
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let gate = g
+            .comp(
+                &[b, t, ff],
+                &[d],
+                vec![
+                    Arg { src: hn, view: View::pick(4, &[Some(0), Some(1), Some(3)]) },
+                    Arg { src: w1, view: View::pick(4, &[Some(2), Some(3)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let act = g
+            .map(&[gate], |v| v[0] / (ExprId::from_f64(1.0) + (-v[0]).exp()))
+            .unwrap();
+        let out = g
+            .comp(
+                &[b, t, d],
+                &[ff],
+                vec![
+                    Arg { src: act, view: View::pick(4, &[Some(0), Some(1), Some(3)]) },
+                    Arg { src: w2, view: View::pick(4, &[Some(2), Some(3)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let ins = vec![
+            (0..b * t).map(|i| ((i * 5 + 3) % vocab) as f64).collect::<Vec<_>>(),
+            ramp(vocab * d, 0.37, -1.0),
+            ramp(d, 0.11, 0.5),
+            ramp(ff * d, 0.07, -0.9),
+            ramp(d * ff, 0.05, -0.6),
+        ];
+        let want = g.eval(&ins, &[out]).remove(0);
+        let (cg, o) = g.substitute_maps(&[out]);
+        let (cg, o) = cg.eliminate_common(&o);
+        let (cg, o) = cg.merge_siblings(&o);
+        let (cg, o) = cg.relayout(&o);
+        let (cg, o) = cg.merge_reduce_dims(&o);
+        let (mut cg, o) = cg.split_reduce_dims(&o);
+        cg.schedule_auto(&o);
+        close(&cg.eval(&ins, &o)[0], &want);
+        let inline = |p: usize| cg.nodes[p].inline;
+        let mut gathers = 0;
+        for i in 0..cg.nodes.len() {
+            if cg.comp_at(i).is_some() && !cg.nodes[i].inline && cg.inlines_gather(i, &inline) {
+                gathers += 1;
+                assert_eq!(cg.nodes[i].tile, (0, 0, 0), "node {i} is tiled over a gather");
+            }
+        }
+        assert!(gathers > 0, "the lookup is inlined into some kernel");
+    }
+
+    /// `x + 1` over `[2, 3, 1, 4]`, an affine reshape of it to `[2, 3, 4]`
+    /// and a reshape of that to `top`.
+    fn reshape_chain(top: &[usize]) -> (TensorGraph, TensorId) {
+        let mut g = TensorGraph::new();
+        let x = g.input(&[2, 3, 1, 4]);
+        let m = g.map(&[x], |v| v[0] + ExprId::from_f64(1.0)).unwrap();
+        let r1 = g.reshape(m, &[2, 3, 4]).unwrap();
+        let r2 = g.reshape(r1, top).unwrap();
+        (g, r2)
+    }
+
+    /// `substitute_maps` of `y` (both cost modes) against `want` and the
+    /// interpreter on the source graph; `comps` nodes must remain.
+    fn check_chain(g: &TensorGraph, y: TensorId, xv: &[f64], want: &[f64], comps: usize) {
+        close(&g.eval(&[xv.to_vec()], &[y])[0], want);
+        for cost_aware in [false, true] {
+            let (fg, outs) = g.substitute_maps_with(&[y], cost_aware);
+            close(&fg.eval(&[xv.to_vec()], &outs)[0], want);
+            assert_eq!(fg.count_comps(&outs), comps);
+        }
+    }
+
+    #[test]
+    fn reshape_of_a_reshaped_map_dissolves_with_it() {
+        // y[i, j] = Σ_{k, l} r2[i, j, k, l]·r2[i, j, l, k]: both reshapes are
+        // affine, so the map fuses into the reduction through the chain
+        let (mut g, r2) = reshape_chain(&[2, 3, 2, 2]);
+        let pick = |dims: [usize; 4]| View {
+            forms: dims.iter().map(|&d| Form::unit(4, d)).collect(),
+            guard: false,
+            gather: None,
+        };
+        let args = vec![
+            Arg {
+                src: r2,
+                view: pick([0, 1, 2, 3]),
+            },
+            Arg {
+                src: r2,
+                view: pick([0, 1, 3, 2]),
+            },
+        ];
+        let y = g
+            .comp(&[2, 3], &[2, 2], args, Some(Monoid::sum()), |v| {
+                vec![v[0] * v[1]]
+            })
+            .unwrap();
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = (0..6)
+            .map(|p| {
+                let a = |c: usize| xv[4 * p + c] + 1.0;
+                (0..4).map(|kl| a(kl) * a(2 * (kl % 2) + kl / 2)).sum()
+            })
+            .collect();
+        check_chain(&g, y, &xv, &want, 1);
+    }
+
+    #[test]
+    fn split_reshape_over_a_reshaped_map_keeps_the_map() {
+        // y[p] = Σ_c r2[p, c] with r2 = [2, 3, 4] → [6, 4], which is not
+        // affine: the map at the base of the chain stays materialized
+        let (mut g, r2) = reshape_chain(&[6, 4]);
+        let args = vec![Arg {
+            src: r2,
+            view: View::identity(2, 2),
+        }];
+        let y = g
+            .comp(&[6], &[4], args, Some(Monoid::sum()), |v| vec![v[0]])
+            .unwrap();
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = (0..6)
+            .map(|p| (0..4).map(|c| xv[4 * p + c] + 1.0).sum())
+            .collect();
+        check_chain(&g, y, &xv, &want, 2);
+    }
+
+    #[test]
+    fn output_reshape_chain_over_a_map_keeps_the_map() {
+        let (g, r2) = reshape_chain(&[2, 3, 2, 2]);
+        let xv = ramp(24, 0.25, -3.0);
+        let want: Vec<f64> = xv.iter().map(|x| x + 1.0).collect();
+        check_chain(&g, r2, &xv, &want, 1);
+    }
+
+    #[test]
     fn guarded_reads_compose_through_spliced_maps() {
         // pad is a map with a guarded read; its consumer reads it plainly,
         // so it splices away and the guard follows the leaf
@@ -6236,5 +6811,131 @@ mod tests {
         let (fg, outs) = g.substitute_maps_with(&[y], false);
         assert_eq!(fg.count_comps(&outs), 1);
         close(&fg.eval(&[xv], &outs)[0], &want);
+    }
+
+    #[test]
+    fn merge_siblings_rejects_cycles() {
+        // Cross-group cycle: a1 and a2 share reader rA; b1 and b2 share reader rB;
+        // b2 depends on a1 and a2 depends on b1. Merging both (a1,a2) and (b1,b2)
+        // would close a cycle in the quotient DAG and panic in eliminate_dead.
+        let mut g = TensorGraph::new();
+        let x = g.input(&[4, 8]);
+        let y = g.input(&[4, 8]);
+        let sum_row = |g: &mut TensorGraph, a: TensorId, b: TensorId| {
+            g.comp(
+                &[4],
+                &[8],
+                vec![
+                    Arg { src: a, view: View::identity(2, 2) },
+                    Arg { src: b, view: View::identity(2, 2) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap()
+        };
+        let a1 = sum_row(&mut g, x, y);
+        let b1 = sum_row(&mut g, x, x);
+        // lift a1, b1 back to [4, 8] to feed b2 and a2
+        let lift = |g: &mut TensorGraph, s: TensorId, base: TensorId| {
+            g.comp(
+                &[4, 8],
+                &[],
+                vec![
+                    Arg { src: s, view: View::pick(2, &[Some(0)]) },
+                    Arg { src: base, view: View::identity(2, 2) },
+                ],
+                None,
+                |v| vec![v[0] + v[1]],
+            )
+            .unwrap()
+        };
+        let a1_l = lift(&mut g, a1, y);
+        let b1_l = lift(&mut g, b1, x);
+        let a2 = sum_row(&mut g, b1_l, y);
+        let b2 = sum_row(&mut g, a1_l, x);
+        let r_a = g.map(&[a1, a2], |v| v[0] + v[1]).unwrap();
+        let r_b = g.map(&[b1, b2], |v| v[0] - v[1]).unwrap();
+        let out = g.map(&[r_a, r_b], |v| v[0] * v[1]).unwrap();
+        let ins = vec![ramp(32, 0.13, -1.0), ramp(32, 0.21, 0.5)];
+        let want = g.eval(&ins, &[out]).remove(0);
+        let (mg, outs) = g.merge_siblings(&[out]);
+        close(&mg.eval(&ins, &outs)[0], &want);
+
+        // Also test a `via {p}` group where one member depends on another:
+        let mut g2 = TensorGraph::new();
+        let u = g2.input(&[4, 8]);
+        let p = g2.map(&[u], |v| v[0] * v[0] + ExprId::from_f64(1.0)).unwrap();
+        let s1 = g2
+            .comp(
+                &[4],
+                &[8],
+                vec![Arg { src: p, view: View::identity(2, 2) }],
+                Some(Monoid::sum()),
+                |v| vec![v[0]],
+            )
+            .unwrap();
+        let s2 = g2
+            .comp(
+                &[4],
+                &[8],
+                vec![
+                    Arg { src: p, view: View::identity(2, 2) },
+                    Arg { src: s1, view: View::pick(2, &[Some(0)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[0] + v[1]],
+            )
+            .unwrap();
+        let o2 = g2.map(&[s1, s2], |v| v[0] + v[1]).unwrap();
+        let u_in = vec![ramp(32, 0.17, -0.5)];
+        let want2 = g2.eval(&u_in, &[o2]).remove(0);
+        let (mg2, outs2) = g2.merge_siblings(&[o2]);
+        close(&mg2.eval(&u_in, &outs2)[0], &want2);
+    }
+
+    #[test]
+    fn split_reduce_dims_preserves_precision_and_gather() {
+        let mut g = TensorGraph::new();
+        let tbl = g.input(&[6, 4]);
+        let idx = g.input(&[3, 2, 4]);
+        let v_idx = View::identity(3, 3);
+        let v_tbl = View::pick(3, &[None, Some(2)]).gather(0, 0, 1);
+        let red = g
+            .comp(
+                &[3],
+                &[2, 4],
+                vec![
+                    Arg { src: idx, view: v_idx },
+                    Arg { src: tbl, view: v_tbl },
+                ],
+                Some(Monoid::sum()),
+                |v| vec![v[1]],
+            )
+            .unwrap();
+        g.set_precision(
+            red,
+            Precision {
+                storage: Format::BF16,
+                ..Precision::default()
+            },
+        );
+        let ins = vec![
+            ramp(24, 0.25, -1.0),
+            (0..24).map(|i| (i % 6) as f64).collect::<Vec<_>>(),
+        ];
+        let want = g.eval(&ins, &[red]).remove(0);
+        let (sg, outs) = g.split_reduce_dims(&[red]);
+        close(&sg.eval(&ins, &outs)[0], &want);
+        // The newly created inner reduction must preserve BF16 storage precision.
+        let inner = sg.nodes.iter().find(|n| {
+            matches!(&n.op, Op::Comp(c) if c.monoid.is_some() && c.red.len() == 1)
+        }).expect("inner reduction");
+        assert_eq!(inner.precision.storage, Format::BF16);
+        // Also verify split_reduction preserves gather semantics.
+        let (sk, sk_outs) = sg.split_reduction(&outs, TensorId(sg.nodes.iter().position(|n| {
+            matches!(&n.op, Op::Comp(c) if c.monoid.is_some() && c.red.len() == 1)
+        }).unwrap() as u32), 2).unwrap();
+        close(&sk.eval(&ins, &sk_outs)[0], &want);
     }
 }

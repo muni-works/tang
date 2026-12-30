@@ -23,6 +23,8 @@ use super::{TensorGraph, TensorId};
 
 #[path = "tensor_cuda_attn_bwd.rs"]
 mod attn_bwd;
+#[path = "tensor_cuda_index_add.rs"]
+mod index_add;
 
 thread_local! {
     static CUDA_SM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -410,6 +412,1034 @@ fn sm90_wgmma_ss(ty: &str, n: usize, ta: bool, tb: bool) -> String {
 }
 
 impl TensorGraph {
+    /// Whether a map comp's read tree is plain affine buffers/iotas (no
+    /// guards, gathers or nested inline maps) — the subset the native
+    /// pointwise map kernel emits directly.
+    fn plain_map_tree(&self, p: usize) -> bool {
+        let Some(c) = self.comp_at(p) else { return false };
+        c.monoid.is_none()
+            && c.red.is_empty()
+            && c.tuple == 0
+            && c.width() == 1
+            && !c.has_gather()
+            && c.args.iter().all(|a| {
+                if a.view.guard || a.view.is_gather() {
+                    return false;
+                }
+                let q = a.src.n();
+                if self.nodes[q].inline {
+                    self.plain_map_tree(q)
+                } else {
+                    matches!(self.nodes[q].op, super::Op::Input(_))
+                        || self.comp_at(q).is_some()
+                }
+            })
+    }
+
+    /// Native case: pointwise map kernel for one or several idempotent
+    /// maps over the same point space, each writing its own buffer (the
+    /// first is `k.node`, the rest `k.writes`), reading the union of
+    /// their buffers.
+    fn cuda_map_group_source(
+        &self,
+        roots: &[usize],
+        reads: &[usize],
+    ) -> Option<String> {
+        let first = self.comp_at(*roots.first()?)?;
+        let pts: Vec<usize> = first.points().iter().map(|d| d.fixed()).collect::<Option<Vec<_>>>()?;
+        if pts.is_empty() {
+            return None;
+        }
+        let points: usize = pts.iter().product();
+        if points == 0 || points > u32::MAX as usize {
+            return None;
+        }
+        let fmt = |j: usize| -> Option<&'static str> {
+            match self.nodes[j].precision.storage {
+                super::Format::F32 => Some("float"),
+                super::Format::F16 | super::Format::BF16 => Some("unsigned short"),
+                _ => None,
+            }
+        };
+        let mut s = String::new();
+        s.push_str("// tang native map (CUDA)\n");
+        s.push_str("#define select(f, t, c) ((c) ? (t) : (f))\n");
+        s.push_str("#define TANG_THREADS 256\n");
+        s.push_str(&format!("#define TANG_TILES {points}\n"));
+        s.push_str("__device__ __forceinline__ float tang_h2f(unsigned short h) { float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h)); return f; }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2h(float f) { unsigned short h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        s.push_str("__device__ __forceinline__ float tang_b2f(unsigned short h) { return __uint_as_float(((unsigned)h) << 16); }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2b(float f) { unsigned short h; asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        let mut params: Vec<String> = Vec::with_capacity(reads.len() + roots.len() + 1);
+        for &r in reads {
+            let ty = fmt(r)?;
+            params.push(format!("const {ty}* __restrict__ b{r}"));
+        }
+        for (slot, &root) in roots.iter().enumerate() {
+            let ty = fmt(root)?;
+            params.push(format!("{ty}* __restrict__ o{slot}"));
+        }
+        params.push("unsigned count".into());
+        s.push_str(&format!(
+            "extern \"C\" __global__ void __launch_bounds__(256) main0({}) {{\n",
+            params.join(", ")
+        ));
+        s.push_str("    (void)count;\n");
+        s.push_str("    unsigned g = blockIdx.x * 256u + threadIdx.x;\n");
+        s.push_str(&format!("    if (g >= {points}u) return;\n"));
+        for (d, &n) in pts.iter().enumerate() {
+            let div: usize = pts[d + 1..].iter().product();
+            if n == 1 {
+                s.push_str(&format!("    unsigned p{d} = 0u;\n"));
+            } else {
+                s.push_str(&format!("    unsigned p{d} = (g / {div}u) % {n}u;\n"));
+            }
+        }
+        let mut tmp = 0usize;
+        for (slot, &root) in roots.iter().enumerate() {
+            let c = self.comp_at(root)?;
+            let rank = c.rank();
+            let coords = |d: usize| format!("p{d}");
+            let mut vals = Vec::with_capacity(c.args.len());
+            let mut block = String::new();
+            for a in &c.args {
+                let v = self.cuda_reduce_value(
+                    a,
+                    &c.args,
+                    rank,
+                    &coords,
+                    reads,
+                    &mut block,
+                    "        ",
+                    &mut tmp,
+                    0,
+                    None,
+                )?;
+                vals.push(v);
+            }
+            let mut body = String::new();
+            let outs = emit_scalar(
+                &mut body,
+                &c.body,
+                &c.body_outs,
+                &format!("t{tmp}_"),
+                &|v| vals[v as usize].clone(),
+            );
+            tmp += 1;
+            for line in body.lines() {
+                let line = line.strip_prefix("let ").unwrap_or(line);
+                block.push_str(&format!("        float {}\n", float_literals(line)));
+            }
+            let out_f = self.nodes[root].precision.storage;
+            let expr = match out_f {
+                super::Format::BF16 => format!("tang_f2b({})", outs[0]),
+                super::Format::F16 => format!("tang_f2h({})", outs[0]),
+                _ => outs[0].clone(),
+            };
+            s.push_str("    {\n");
+            s.push_str(&block);
+            s.push_str(&format!("        o{slot}[g] = {expr};\n"));
+            s.push_str("    }\n");
+        }
+        s.push_str("}\n");
+        Some(s)
+    }
+
+    /// Native pointwise map lowering plus horizontal fusion: eligible
+    /// transpiled map kernels become direct CUDA map kernels, and
+    /// independent maps with the same point dims that can share one launch
+    /// become one multi-output kernel (the first keeps the node, the rest
+    /// move to `k.writes`). `TANG_FUSE_MAPS=0` disables it.
+    fn fuse_cuda_maps(&self, mut program: WgslProgram) -> WgslProgram {
+        if std::env::var("TANG_FUSE_MAPS").ok().as_deref() == Some("0") {
+            return program;
+        }
+        let n = program.kernels.len();
+        // writer kernel position per buffer node (node, then writes)
+        let mut writer: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for (ki, k) in program.kernels.iter().enumerate() {
+            for t in k.outputs() {
+                writer.entry(t.index()).or_insert(ki);
+            }
+        }
+        let mut cands: Vec<Option<(usize, Vec<usize>, Vec<usize>)>> = vec![None; n];
+        for (ki, k) in program.kernels.iter().enumerate() {
+            if !k.source.starts_with("// Auto-generated by tang-compile: WGSL kernel as CUDA C++")
+                || !k.writes.is_empty()
+            {
+                continue;
+            }
+            let root = k.node.index();
+            if self.nodes[root].inline || self.nodes[root].host.is_some() {
+                continue;
+            }
+            let Some(c) = self.comp_at(root) else { continue };
+            if c.monoid.is_some() || !c.red.is_empty() || c.tuple != 0 || c.width() != 1 {
+                continue;
+            }
+            if !self.plain_map_tree(root) {
+                continue;
+            }
+            let pts: Vec<usize> = match c.points().iter().map(|d| d.fixed()).collect::<Option<Vec<_>>>() {
+                Some(p) if !p.is_empty() => p,
+                _ => continue,
+            };
+            let reads: Vec<usize> = k.reads.iter().map(|t| t.index()).collect();
+            // every read must be available at this kernel's position (an
+            // input, or written by an earlier kernel)
+            let ready = reads.iter().all(|&r| {
+                matches!(self.nodes[r].op, super::Op::Input(_))
+                    || writer.get(&r).is_some_and(|&w| w < ki)
+            });
+            if !ready {
+                continue;
+            }
+            cands[ki] = Some((root, pts, reads));
+        }
+        let mut assigned = vec![false; n];
+        let mut replacements: Vec<Option<String>> = vec![None; n];
+        let mut new_writes: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut new_reads: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dropped = vec![false; n];
+        for i in 0..n {
+            if assigned[i] || cands[i].is_none() {
+                continue;
+            }
+            let (root0, pts0, reads0) = cands[i].clone().unwrap();
+            let mut group = vec![i];
+            let mut roots = vec![root0];
+            let mut union = reads0.clone();
+            for j in i + 1..n {
+                if assigned[j] || group.len() >= 8 {
+                    continue;
+                }
+                let Some((rootj, ptsj, readsj)) = cands[j].clone() else { continue };
+                if ptsj != pts0 {
+                    continue;
+                }
+                // the later map must not read any group member's output,
+                // and its inputs must be ready at i's position; no earlier
+                // kernel may read a later member's output
+                if readsj.iter().any(|r| roots.contains(r)) {
+                    continue;
+                }
+                if readsj.iter().any(|&r| {
+                    !matches!(self.nodes[r].op, super::Op::Input(_))
+                        && !writer.get(&r).is_some_and(|&w| w < i)
+                }) {
+                    continue;
+                }
+                let early_reader = (0..i).any(|p| {
+                    program.kernels[p].reads.iter().any(|t| t.index() == rootj)
+                        || program.kernels[p].node.index() == rootj
+                });
+                if early_reader {
+                    continue;
+                }
+                let mut u = union.clone();
+                for r in &readsj {
+                    if !u.contains(r) {
+                        u.push(*r);
+                    }
+                }
+                if u.len() > 96 {
+                    continue;
+                }
+                union = u;
+                roots.push(rootj);
+                group.push(j);
+            }
+            if let Some(src) = self.cuda_map_group_source(&roots, &union) {
+                assigned[i] = true;
+                replacements[i] = Some(src);
+                new_reads[i] = union;
+                new_writes[i] = roots[1..].to_vec();
+                for &g in &group[1..] {
+                    assigned[g] = true;
+                    dropped[g] = true;
+                }
+            }
+        }
+        // rebuild kernels, keeping order and updating fused entries
+        let mut out = Vec::with_capacity(n);
+        for ki in 0..n {
+            if dropped[ki] {
+                continue;
+            }
+            let mut k = program.kernels[ki].clone();
+            if let Some(src) = replacements[ki].take() {
+                let points: usize = self
+                    .comp_at(k.node.index())
+                    .and_then(|c| c.points().iter().map(|d| d.fixed()).product())
+                    .unwrap_or(k.points as usize);
+                k.source = src;
+                k.reads = new_reads[ki].iter().map(|&r| TensorId(r as u32)).collect();
+                k.writes = new_writes[ki].iter().map(|&r| TensorId(r as u32)).collect();
+                k.workgroup_size = 256;
+                k.count = points as u32;
+                k.points = points as u32;
+            }
+            out.push(k);
+        }
+        program.kernels = out;
+        program
+    }
+}
+
+impl TensorGraph {
+    /// A pointwise map whose output dims are a cyclic permutation
+    /// `[V, R...]` of one big input buffer's `[R..., V]` row-major layout
+    /// (the vocab CE-gradient / embedding-gradient transpose): run it as
+    /// a shared-memory 32×32 tiled transpose, so both the big read and
+    /// the write are coalesced. Other args are ordinary per-point reads.
+    fn cuda_transpose_map_kernel(&self, root: usize, reads: &[usize]) -> Option<String> {
+        let c = self.comp_at(root)?;
+        if self.nodes[root].inline || self.nodes[root].host.is_some() {
+            return None;
+        }
+        if c.monoid.is_some() || !c.red.is_empty() || c.tuple != 0 || c.width() != 1 {
+            return None;
+        }
+        let pts: Vec<usize> = c.points().iter().map(|d| d.fixed()).collect::<Option<Vec<_>>>()?;
+        if pts.len() < 2 {
+            return None;
+        }
+        let rank = pts.len();
+        let v_n = pts[0];
+        let rows: usize = pts[1..].iter().product();
+        if v_n == 0 || rows == 0 {
+            return None;
+        }
+        let fmt = |j: usize| -> Option<&'static str> {
+            match self.nodes[j].precision.storage {
+                super::Format::F32 => Some("float"),
+                super::Format::F16 | super::Format::BF16 => Some("unsigned short"),
+                _ => None,
+            }
+        };
+        let out_f = self.nodes[root].precision.storage;
+        let out_ty = fmt(root)?;
+        let mut params: Vec<String> = Vec::with_capacity(reads.len() + 2);
+        for &j in reads {
+            let ty = fmt(j)?;
+            params.push(format!("const {ty}* __restrict__ b{j}"));
+        }
+        params.push(format!("{out_ty}* __restrict__ out"));
+        params.push("unsigned count".into());
+        // the cyclic-permutation input: shape [pts[1..], v_n], view
+        // src dim d -> space dim (d + 1) mod rank
+        let mut big = None;
+        for (ai, a) in c.args.iter().enumerate() {
+            if a.view.guard || a.view.is_gather() {
+                return None;
+            }
+            let sh: Vec<usize> = match self.nodes[a.src.n()]
+                .shape
+                .iter()
+                .map(|d| d.fixed())
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(sh) => sh,
+                None => continue,
+            };
+            if sh.len() != rank || a.view.forms.len() != rank {
+                continue;
+            }
+            if sh[rank - 1] != v_n || sh[..rank - 1] != pts[1..] {
+                continue;
+            }
+            let ok = (0..rank).all(|d| {
+                let expect = if d == rank - 1 { 0 } else { d + 1 };
+                let f = &a.view.forms[d];
+                f.offset == 0
+                    && f.coefs
+                        .iter()
+                        .enumerate()
+                        .all(|(k, &cc)| cc == if k == expect { 1 } else { 0 })
+            });
+            let st = self.storage(a.src).n();
+            if ok && !self.nodes[a.src.n()].inline && reads.contains(&st) {
+                if big.replace(ai).is_some() {
+                    return None;
+                }
+            }
+        }
+        let big = big?;
+        let tiles_v = v_n.div_ceil(32);
+        let tiles_r = rows.div_ceil(32);
+        let n_tiles = tiles_v * tiles_r;
+        let mut s = String::new();
+        s.push_str("// tang transpose-map (CUDA)\n");
+        s.push_str("#define select(f, t, c) ((c) ? (t) : (f))\n");
+        s.push_str("#define TANG_THREADS 256\n");
+        s.push_str(&format!("#define TANG_TILES {n_tiles}\n"));
+        s.push_str("__device__ __forceinline__ float tang_h2f(unsigned short h) { float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h)); return f; }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2h(float f) { unsigned short h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        s.push_str("__device__ __forceinline__ float tang_b2f(unsigned short h) { return __uint_as_float(((unsigned)h) << 16); }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2b(float f) { unsigned short h; asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        s.push_str(&format!(
+            "extern \"C\" __global__ void __launch_bounds__(256) main0({}) {{\n",
+            params.join(", ")
+        ));
+        s.push_str("    (void)count;\n");
+        s.push_str("    __shared__ float tang_tile[32][33];\n");
+        s.push_str("    unsigned tile = blockIdx.x + blockIdx.y * 65535u;\n");
+        s.push_str(&format!("    if (tile >= {n_tiles}u) return;\n"));
+        s.push_str(&format!("    unsigned tv = (tile % {tiles_v}u) * 32u;\n"));
+        s.push_str(&format!("    unsigned tr = (tile / {tiles_v}u) * 32u;\n"));
+        s.push_str("    unsigned tid = threadIdx.x, tx = tid & 31u, ty = tid >> 5u;\n");
+        let mut tmp = 0usize;
+        // load phase: source-coalesced (consecutive tx = consecutive V)
+        for i in 0..4 {
+            let off = i * 8;
+            s.push_str(&format!("    {{\n"));
+            s.push_str(&format!("        unsigned vv = tv + tx;\n"));
+            s.push_str(&format!("        unsigned rr = tr + ty + {off}u;\n"));
+            s.push_str(&format!(
+                "        if (vv < {v_n}u && rr < {rows}u) {{\n"
+            ));
+            s.push_str("            unsigned p0 = vv;\n");
+            for d in 1..rank {
+                let div: usize = pts[d + 1..].iter().product();
+                if pts[d] == 1 {
+                    s.push_str(&format!("            unsigned p{d} = 0u;\n"));
+                } else {
+                    s.push_str(&format!(
+                        "            unsigned p{d} = (rr / {div}u) % {}u;\n",
+                        pts[d]
+                    ));
+                }
+            }
+            let coords = |d: usize| format!("p{d}");
+            let mut vals = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                let v = self.cuda_reduce_value(
+                    a,
+                    &c.args,
+                    rank,
+                    &coords,
+                    reads,
+                    &mut s,
+                    "            ",
+                    &mut tmp,
+                    0,
+                    None,
+                )?;
+                vals.push(v);
+            }
+            let mut body = String::new();
+            let outs = emit_scalar(
+                &mut body,
+                &c.body,
+                &c.body_outs,
+                &format!("m{tmp}_"),
+                &|v| vals[v as usize].clone(),
+            );
+            for line in body.lines() {
+                let line = line.strip_prefix("let ").unwrap_or(line);
+                s.push_str(&format!("            float {}\n", float_literals(line)));
+            }
+            s.push_str(&format!(
+                "            tang_tile[tx][ty + {off}u] = {};\n",
+                outs[0]
+            ));
+            s.push_str("        }\n    }\n");
+        }
+        let _ = big;
+        s.push_str("    __syncthreads();\n");
+        // store phase: output-coalesced (consecutive tx = consecutive row)
+        let conv = |e: &str| -> String {
+            match out_f {
+                super::Format::BF16 => format!("tang_f2b({e})"),
+                super::Format::F16 => format!("tang_f2h({e})"),
+                _ => e.to_string(),
+            }
+        };
+        for i in 0..4 {
+            let off = i * 8;
+            s.push_str("    {\n");
+            s.push_str(&format!("        unsigned vv = tv + ty + {off}u;\n"));
+            s.push_str("        unsigned rr = tr + tx;\n");
+            s.push_str(&format!(
+                "        if (vv < {v_n}u && rr < {rows}u) out[vv * {rows}u + rr] = {};\n",
+                conv(&format!("tang_tile[ty + {off}u][tx]"))
+            ));
+            s.push_str("    }\n");
+        }
+        s.push_str("}\n");
+        Some(s)
+    }
+
+    /// A direct CUDA kernel for a reduction `root` (or the epilogue map
+    /// of an inlined reduction): one workgroup per output point, threads
+    /// stride the flattened reduce space, a warp-shuffle reduction per
+    /// warp and one shared-memory pass across warps. `None` when the shape,
+    /// a view (guard, gather) or a precision falls outside what it emits;
+    /// the caller then keeps the transpiled WGSL kernel.
+    fn cuda_reduction_kernel(&self, root: usize, reads: &[usize]) -> Option<String> {
+        if std::env::var("TANG_NATIVE_RED").ok().as_deref() == Some("0") {
+            return None;
+        }
+        let c = self.comp_at(root)?;
+        if self.nodes[root].inline || self.nodes[root].host.is_some() {
+            return None;
+        }
+        let red_node = self.tiled_reduction(root)?;
+        let rc = self.comp_at(red_node)?;
+        let m = rc.monoid.as_ref()?;
+        let w = m.width;
+        if w == 0 || w != rc.body_outs.len() {
+            return None;
+        }
+        if self.nodes[red_node].precision.accum != super::Format::F32 {
+            return None;
+        }
+        let epi = red_node != root;
+        if epi {
+            self.epilogue_read(c, red_node)?;
+            if c.points().len() != rc.points().len() {
+                return None;
+            }
+        }
+        let fixed = |d: &[super::Dim]| -> Option<Vec<usize>> {
+            d.iter().map(|x| x.fixed()).collect()
+        };
+        let pts = fixed(rc.points())?;
+        let reds = fixed(&rc.red)?;
+        if pts.is_empty() || reds.is_empty() {
+            return None;
+        }
+        let points: usize = pts.iter().product();
+        let r_total: usize = reds.iter().product();
+        if points == 0 || r_total == 0 {
+            return None;
+        }
+        let fmt = |j: usize| -> Option<&'static str> {
+            match self.nodes[j].precision.storage {
+                super::Format::F32 => Some("float"),
+                super::Format::F16 | super::Format::BF16 => Some("unsigned short"),
+                _ => None,
+            }
+        };
+        let out_f = self.nodes[root].precision.storage;
+        let out_ty = fmt(root)?;
+        let mut params: Vec<String> = Vec::with_capacity(reads.len() + 2);
+        for &j in reads {
+            let ty = fmt(j)?;
+            params.push(format!("const {ty}* __restrict__ b{j}"));
+        }
+        params.push(format!("{out_ty}* __restrict__ out"));
+        params.push("unsigned count".into());
+        // a power-of-two workgroup sized to the reduce space
+        let threads: usize = r_total.next_power_of_two().clamp(32, 256);
+        // one workgroup per point: only for the point counts a reduction
+        // has (a matmul-shaped tile that failed the mma tests can have
+        // millions of points and a huge reduce space; it keeps its WGSL
+        // fallback), and only when the launch count fits in `u32`.
+        // Respect the scheduler's own split choice: above MANY_POINTS
+        // (16384) it lowers a reduction to one thread per point, and a
+        // workgroup per point there is pure block-launch overhead (the
+        // optimizer's [512,1280] / 512 reductions were 10x slower).
+        let scheduled_split = self.nodes[root].split > 0;
+        if (!scheduled_split && points >= (1 << 14))
+            || points > (1 << 20)
+            || points.checked_mul(threads).is_none_or(|c| c > u32::MAX as usize)
+            || points.checked_mul(r_total).is_none_or(|c| c > (1 << 29))
+        {
+            return None;
+        }
+        let nwarps = threads / 32;
+        let rank = rc.rank();
+        let mut s = String::new();
+        s.push_str("// tang native reduction (CUDA)\n");
+        s.push_str("#define select(f, t, c) ((c) ? (t) : (f))\n");
+        s.push_str(&format!("#define TANG_THREADS {threads}\n"));
+        s.push_str(&format!("#define TANG_TILES {points}\n"));
+        s.push_str("__device__ __forceinline__ float tang_h2f(unsigned short h) { float f; asm(\"cvt.f32.f16 %0, %1;\" : \"=f\"(f) : \"h\"(h)); return f; }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2h(float f) { unsigned short h; asm(\"cvt.rn.f16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        s.push_str("__device__ __forceinline__ float tang_b2f(unsigned short h) { return __uint_as_float(((unsigned)h) << 16); }\n");
+        s.push_str("__device__ __forceinline__ unsigned short tang_f2b(float f) { unsigned short h; asm(\"cvt.rn.bf16.f32 %0, %1;\" : \"=h\"(h) : \"f\"(f)); return h; }\n");
+        s.push_str(&format!(
+            "extern \"C\" __global__ void __launch_bounds__({threads}) main0({}) {{\n",
+            params.join(", ")
+        ));
+        s.push_str("    (void)count;\n");
+        s.push_str("    unsigned g = blockIdx.x + blockIdx.y * 65535u;\n");
+        s.push_str(&format!("    if (g >= {points}u) return;\n"));
+        s.push_str("    unsigned tid = threadIdx.x;\n");
+        s.push_str("    unsigned lane = tid & 31u, warp = tid >> 5u;\n");
+        for (d, &n) in pts.iter().enumerate() {
+            let div: usize = pts[d + 1..].iter().product();
+            if n == 1 {
+                s.push_str(&format!("    unsigned p{d} = 0u;\n"));
+            } else {
+                s.push_str(&format!("    unsigned p{d} = (g / {div}u) % {n}u;\n"));
+            }
+        }
+        for (i, v) in m.identity.iter().enumerate() {
+            s.push_str(&format!("    float acc{i} = {};\n", super::wgsl::lit(*v)));
+        }
+        let mut tmp = 0usize;
+        s.push_str(&format!(
+            "    for (unsigned ri = tid; ri < {r_total}u; ri += {threads}u) {{\n"
+        ));
+        for (j, &n) in reds.iter().enumerate() {
+            let div: usize = reds[j + 1..].iter().product();
+            if n == 1 {
+                s.push_str(&format!("        unsigned r{j} = 0u;\n"));
+            } else {
+                s.push_str(&format!("        unsigned r{j} = (ri / {div}u) % {n}u;\n"));
+            }
+        }
+        let coords = |d: usize| -> String {
+            if d < pts.len() {
+                format!("p{d}")
+            } else {
+                format!("r{}", d - pts.len())
+            }
+        };
+        let mut vals = Vec::with_capacity(rc.args.len());
+        for a in &rc.args {
+            let v = self.cuda_reduce_value(
+                a,
+                &rc.args,
+                rank,
+                &coords,
+                reads,
+                &mut s,
+                "        ",
+                &mut tmp,
+                0,
+                None,
+            )?;
+            vals.push(v);
+        }
+        let mut body = String::new();
+        let elem = emit_scalar(&mut body, &rc.body, &rc.body_outs, &format!("t{tmp}_"), &|v| {
+            vals[v as usize].clone()
+        });
+        tmp += 1;
+        for line in body.lines() {
+            let line = line.strip_prefix("let ").unwrap_or(line);
+            s.push_str(&format!("        float {}\n", float_literals(line)));
+        }
+        s.push_str(&cuda_combine(m, &(0..w).map(|i| format!("acc{i}")).collect::<Vec<_>>(), &elem, &mut tmp, "        "));
+        s.push_str("    }\n");
+        // per-warp reduction
+        s.push_str("    #pragma unroll\n");
+        s.push_str("    for (int off = 16; off > 0; off >>= 1) {\n");
+        for i in 0..w {
+            s.push_str(&format!(
+                "        float o{i} = __shfl_down_sync(0xffffffffu, acc{i}, off);\n"
+            ));
+        }
+        s.push_str("        if (lane + (unsigned)off < 32u) {\n");
+        s.push_str(&cuda_combine(
+            m,
+            &(0..w).map(|i| format!("acc{i}")).collect::<Vec<_>>(),
+            &(0..w).map(|i| format!("o{i}")).collect::<Vec<_>>(),
+            &mut tmp,
+            "            ",
+        ));
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str(&format!("    __shared__ float tang_wred[{}];\n", nwarps * w));
+        s.push_str("    if (lane == 0u) {\n");
+        for i in 0..w {
+            s.push_str(&format!("        tang_wred[warp * {w} + {i}] = acc{i};\n"));
+        }
+        s.push_str("    }\n");
+        s.push_str("    __syncthreads();\n");
+        s.push_str("    if (warp == 0u) {\n");
+        for i in 0..w {
+            s.push_str(&format!(
+                "        float bcc{i} = lane < {nwarps}u ? tang_wred[lane * {w} + {i}] : {};\n",
+                super::wgsl::lit(m.identity[i])
+            ));
+        }
+        s.push_str("        #pragma unroll\n");
+        s.push_str("        for (int off = 16; off > 0; off >>= 1) {\n");
+        for i in 0..w {
+            s.push_str(&format!(
+                "            float o{i} = __shfl_down_sync(0xffffffffu, bcc{i}, off);\n"
+            ));
+        }
+        s.push_str("            if (lane + (unsigned)off < 32u) {\n");
+        s.push_str(&cuda_combine(
+            m,
+            &(0..w).map(|i| format!("bcc{i}")).collect::<Vec<_>>(),
+            &(0..w).map(|i| format!("o{i}")).collect::<Vec<_>>(),
+            &mut tmp,
+            "                ",
+        ));
+        s.push_str("            }\n");
+        s.push_str("        }\n");
+        s.push_str("        if (lane == 0u) {\n");
+        let store = |e: &str| -> String {
+            match out_f {
+                super::Format::BF16 => format!("tang_f2b({e})"),
+                super::Format::F16 => format!("tang_f2h({e})"),
+                _ => e.to_string(),
+            }
+        };
+        if !epi {
+            let w_out = c.width();
+            for i in 0..w_out.min(w) {
+                s.push_str(&format!(
+                    "            out[g * {w_out}u + {i}u] = {};\n",
+                    store(&format!("bcc{i}"))
+                ));
+            }
+        } else {
+            let pc = |d: usize| format!("p{d}");
+            let mut evals = Vec::with_capacity(c.args.len());
+            for a in &c.args {
+                if a.src.n() == red_node {
+                    if m.identity.len() <= self.epilogue_slot(a) {
+                        return None;
+                    }
+                    evals.push(format!("bcc{}", self.epilogue_slot(a)));
+                } else {
+                    let v = self.cuda_reduce_value(
+                        a,
+                        &c.args,
+                        pts.len(),
+                        &pc,
+                        reads,
+                        &mut s,
+                        "            ",
+                        &mut tmp,
+                        0,
+                        None,
+                    )?;
+                    evals.push(v);
+                }
+            }
+            let mut body = String::new();
+            let outs = emit_scalar(&mut body, &c.body, &c.body_outs, &format!("e{tmp}_"), &|v| {
+                evals[v as usize].clone()
+            });
+            let _ = &mut tmp;
+            for line in body.lines() {
+                let line = line.strip_prefix("let ").unwrap_or(line);
+                s.push_str(&format!("            float {}\n", float_literals(line)));
+            }
+            let w_out = c.width();
+            for (i, o) in outs.iter().enumerate().take(w_out) {
+                s.push_str(&format!(
+                    "            out[g * {w_out}u + {i}u] = {};\n",
+                    store(o)
+                ));
+            }
+        }
+        s.push_str("        }\n");
+        s.push_str("    }\n");
+        s.push_str("}\n");
+        Some(s)
+    }
+
+    /// A scalar value read by a native reduction body: a buffer load (with
+    /// its storage format, guard bounds and gathered-index shift), an iota
+    /// coordinate, or an inlined pointwise map thereof. Writes the load(s)
+    /// into `s`. `owner` is the comp whose args `a` is (for a gather's index
+    /// arg); `pre` is an already-emitted index variable when an outer
+    /// gather was resolved at the calling level.
+    #[allow(clippy::too_many_arguments)]
+    fn cuda_reduce_value(
+        &self,
+        a: &Arg,
+        owner: &[Arg],
+        rank: usize,
+        coords: &dyn Fn(usize) -> String,
+        reads: &[usize],
+        s: &mut String,
+        indent: &str,
+        tmp: &mut usize,
+        depth: usize,
+        pre: Option<&str>,
+    ) -> Option<String> {
+        if depth > 6 {
+            return None;
+        }
+        let p = a.src.n();
+        if let super::Op::Reshape(inner) = self.nodes[p].op {
+            // a reshape of a materialized buffer is a row-major alias:
+            // address the storage directly with the reshape's shape; only
+            // a reshape of an inlined comp has to dissolve into its view
+            let st = self.storage(a.src).n();
+            if self.nodes[st].inline {
+                if a.view.guard || a.view.is_gather() {
+                    return None;
+                }
+                let view = a
+                    .view
+                    .through_reshape(&self.nodes[p].shape, &self.nodes[inner.n()].shape)?;
+                let b = Arg { src: inner, view };
+                return self.cuda_reduce_value(
+                    &b, owner, rank, coords, reads, s, indent, tmp, depth + 1, pre,
+                );
+            }
+        }
+        if let super::Op::Iota(dim) = &self.nodes[p].op {
+            if a.view.guard || a.view.is_gather() {
+                return None;
+            }
+            let f = a.view.forms.get(*dim)?;
+            let mut e = format!("{}", f.offset);
+            for (d, &c) in f.coefs.iter().enumerate().take(rank) {
+                if c != 0 {
+                    e.push_str(&format!(" + {c} * {}", coords(d)));
+                }
+            }
+            let v = format!("v{}", *tmp);
+            *tmp += 1;
+            s.push_str(&format!("{indent}float {v} = (float)({e});\n"));
+            return Some(v);
+        }
+        let gather_iv = match &a.view.gather {
+            None => None,
+            Some(g) => {
+                let iv = match pre {
+                    Some(v) => v.to_string(),
+                    None => {
+                        let index = owner.get(g.arg)?;
+                        if index.view.guard || index.view.is_gather() {
+                            return None;
+                        }
+                        let val = self.cuda_reduce_value(
+                            index,
+                            owner,
+                            rank,
+                            coords,
+                            reads,
+                            s,
+                            indent,
+                            tmp,
+                            depth + 1,
+                            None,
+                        )?;
+                        let iv = format!("g{}", *tmp);
+                        *tmp += 1;
+                        s.push_str(&format!(
+                            "{indent}long long {iv} = (long long)rintf({val});\n"
+                        ));
+                        iv
+                    }
+                };
+                Some((g.coefs.clone(), iv))
+            }
+        };
+        if self.nodes[p].inline {
+            if a.view.guard {
+                return None;
+            }
+            let mc = self.comp_at(p)?;
+            if mc.monoid.is_some() || !mc.red.is_empty() || mc.width() != 1 || mc.tuple != 0 {
+                return None;
+            }
+            let mut vals = Vec::with_capacity(mc.args.len());
+            for sa in &mc.args {
+                let v = match (&sa.view.gather, &a.view.gather) {
+                    (Some(_), Some(_)) => return None,
+                    (Some(gi), None) => {
+                        if sa.view.guard {
+                            return None;
+                        }
+                        // the map's own gather: its index arg read at the
+                        // map's coordinates (the outer view)
+                        let ia = mc.args.get(gi.arg)?;
+                        if ia.view.guard || ia.view.is_gather() {
+                            return None;
+                        }
+                        let iview = ia.view.compose(&a.view, rank);
+                        let iconst = Arg { src: ia.src, view: iview };
+                        let ival = self.cuda_reduce_value(
+                            &iconst,
+                            &mc.args,
+                            rank,
+                            coords,
+                            reads,
+                            s,
+                            indent,
+                            tmp,
+                            depth + 1,
+                            None,
+                        )?;
+                        let iv = format!("g{}", *tmp);
+                        *tmp += 1;
+                        s.push_str(&format!(
+                            "{indent}long long {iv} = (long long)rintf({ival});\n"
+                        ));
+                        let view = sa.view.compose(&a.view, rank);
+                        let comp = Arg { src: sa.src, view };
+                        self.cuda_reduce_value(
+                            &comp,
+                            &mc.args,
+                            rank,
+                            coords,
+                            reads,
+                            s,
+                            indent,
+                            tmp,
+                            depth + 1,
+                            Some(&iv),
+                        )?
+                    }
+                    (None, Some(_)) => {
+                        let view = sa.view.compose(&a.view, rank);
+                        let comp = Arg { src: sa.src, view };
+                        let pre = gather_iv.as_ref().map(|(_, iv)| iv.as_str());
+                        self.cuda_reduce_value(
+                            &comp,
+                            &mc.args,
+                            rank,
+                            coords,
+                            reads,
+                            s,
+                            indent,
+                            tmp,
+                            depth + 1,
+                            pre,
+                        )?
+                    }
+                    (None, None) => {
+                        let view = sa.view.compose(&a.view, rank);
+                        let comp = Arg { src: sa.src, view };
+                        self.cuda_reduce_value(
+                            &comp,
+                            &mc.args,
+                            rank,
+                            coords,
+                            reads,
+                            s,
+                            indent,
+                            tmp,
+                            depth + 1,
+                            None,
+                        )?
+                    }
+                };
+                vals.push(v);
+            }
+            let mut body = String::new();
+            let outs = emit_scalar(&mut body, &mc.body, &mc.body_outs, &format!("m{tmp}_"), &|v| {
+                vals[v as usize].clone()
+            });
+            *tmp += 1;
+            for line in body.lines() {
+                let line = line.strip_prefix("let ").unwrap_or(line);
+                s.push_str(&format!("{indent}float {}\n", float_literals(line)));
+            }
+            let v = format!("v{}", *tmp);
+            *tmp += 1;
+            s.push_str(&format!("{indent}float {v} = {};\n", outs[0]));
+            return Some(v);
+        }
+        let st = self.storage(a.src).n();
+        if !reads.contains(&st) {
+            return None;
+        }
+        let fmt = match self.nodes[st].precision.storage {
+            super::Format::F32 => 0,
+            super::Format::F16 => 1,
+            super::Format::BF16 => 2,
+            _ => return None,
+        };
+        let shape: Vec<usize> = self.nodes[a.src.n()]
+            .shape
+            .iter()
+            .map(|d| d.fixed())
+            .collect::<Option<Vec<_>>>()?;
+        // per source dim coordinates over the iteration space (plus any
+        // gathered-index shift)
+        let mut coords_expr: Vec<String> = Vec::with_capacity(shape.len());
+        for (d, form) in a.view.forms.iter().enumerate().take(shape.len()) {
+            let mut e = format!("{}", form.offset);
+            for (k, &c) in form.coefs.iter().enumerate().take(rank) {
+                if c != 0 {
+                    e.push_str(&format!(" + {c} * {}", coords(k)));
+                }
+            }
+            if let Some((gc, iv)) = &gather_iv {
+                let gcoef = gc.get(d).copied().unwrap_or(0);
+                if gcoef != 0 {
+                    e.push_str(&format!(" + {gcoef} * {iv}"));
+                }
+            }
+            coords_expr.push(e);
+        }
+        let mut strides = vec![1i64; shape.len()];
+        for d in (0..shape.len().saturating_sub(1)).rev() {
+            strides[d] = strides[d + 1].checked_mul(shape[d + 1] as i64)?;
+        }
+        let mut terms = String::from("0");
+        for d in 0..shape.len() {
+            if strides[d] == 1 {
+                terms.push_str(&format!(" + ({})", coords_expr[d]));
+            } else if strides[d] != 0 {
+                terms.push_str(&format!(" + {} * ({})", strides[d], coords_expr[d]));
+            }
+        }
+        let load = match fmt {
+            0 => format!("b{st}[(unsigned)({terms})]"),
+            1 => format!("tang_h2f(b{st}[(unsigned)({terms})])"),
+            _ => format!("tang_b2f(b{st}[(unsigned)({terms})])"),
+        };
+        let v = format!("v{}", *tmp);
+        *tmp += 1;
+        if a.view.guard || gather_iv.is_some() {
+            let cond: Vec<String> = coords_expr
+                .iter()
+                .zip(&shape)
+                .map(|(e, &n)| format!("(unsigned)({e}) < {n}u"))
+                .collect();
+            let cond = if cond.is_empty() {
+                String::from("true")
+            } else {
+                cond.join(" && ")
+            };
+            s.push_str(&format!("{indent}float {v} = 0.0f;\n"));
+            s.push_str(&format!("{indent}if ({cond}) {v} = {load};\n"));
+        } else {
+            s.push_str(&format!("{indent}float {v} = {load};\n"));
+        }
+        Some(v)
+    }
+}
+
+/// Fold the element state `elem` (or `other`) into `acc` with the monoid
+/// combine, emitted as C statements.
+fn cuda_combine(
+    m: &super::Monoid,
+    acc: &[String],
+    elem: &[String],
+    tmp: &mut usize,
+    indent: &str,
+) -> String {
+    let tag = format!("c{}_", *tmp);
+    *tmp += 1;
+    let mut body = String::new();
+    let w = m.width;
+    let outs = emit_scalar(&mut body, &m.combine, &m.outs, &tag, &|v| {
+        let v = v as usize;
+        if v < w {
+            acc[v].clone()
+        } else {
+            elem[v - w].clone()
+        }
+    });
+    let mut out = String::new();
+    for line in body.lines() {
+        let line = line.strip_prefix("let ").unwrap_or(line);
+        out.push_str(&format!("{indent}float {}\n", float_literals(line)));
+    }
+    for (i, o) in outs.iter().enumerate() {
+        out.push_str(&format!("{indent}{} = {o};\n", acc[i]));
+    }
+    out
+}
+
+impl TensorGraph {
     /// CUDA source for `root` as a tensor-core tile in the default block
     /// shape, or `None` when it is not matmul-shaped.
     pub fn cuda_mma_kernel(&self, root: usize, reads: &[usize]) -> Option<String> {
@@ -633,6 +1663,8 @@ impl TensorGraph {
         // staged operand, A stages first, then B
         let rc = self.comp_at(red_node)?;
         let rank = rc.rank();
+        let reds: Vec<usize> = rc.red.iter().map(|d| d.n()).collect();
+        let flat_red = reds.len() > 1;
         let nwarps = sh.warps_m * sh.warps_n;
         let mut nested: Vec<Vec<Nested>> = Vec::new();
         let mut nest_regs = 0;
@@ -818,8 +1850,10 @@ impl TensorGraph {
             let first = it.next()?;
             it.all(|x| x == first).then_some(first)
         };
-        let zero_cond = [(true, common(true)), (false, common(false))]
+        let zero_cond = (!flat_red)
+            .then(|| [(true, common(true)), (false, common(false))])
             .into_iter()
+            .flatten()
             .find_map(|(side_a, st)| {
                 let st = st?;
                 let map = if side_a {
@@ -1261,11 +2295,25 @@ impl TensorGraph {
                     match &self.nodes[sa.src.n()].op {
                         super::Op::Iota(dd) => {
                             let f = &view.forms[*dd];
-                            format!("(float)({})", affine(f.offset, &f.coefs))
+                            let a = super::msl_mma::Addr {
+                                offset: f.offset,
+                                coefs: f.coefs.clone(),
+                            };
+                            let a = if flat_red {
+                                super::msl_mma::flatten_red(&a, pts.len(), &reds).expect("flat iota")
+                            } else {
+                                a
+                            };
+                            format!("(float)({})", affine(a.offset, &a.coefs))
                         }
                         _ => {
                             let composed = super::Arg { src: sa.src, view };
                             let a = self.flat_addr(&composed, rank);
+                            let a = if flat_red {
+                                super::msl_mma::flatten_red(&a, pts.len(), &reds).expect("flat map arg")
+                            } else {
+                                a
+                            };
                             ld(
                                 storage(sa.src.n()),
                                 &format!("(unsigned)({})", affine(a.offset, &a.coefs)),
@@ -2013,19 +3061,100 @@ impl TensorGraph {
     /// the tensor-core tiles recompute them per staged block, so every
     /// variant lowers that schedule.
     pub fn to_cuda_variant(&self, outputs: &[TensorId], variant: Option<usize>) -> WgslProgram {
+        // every kernel transpiled (the f32 reference): no tensor-core
+        // nesting and no fused attention backward, whose bf16 mma (and,
+        // with TANG_ATTN_BF16_OPS=1, bf16 operand buffers) it would carry
+        if variant.is_none() {
+            let mut program = self.to_cuda_variant_scheduled(outputs, None);
+            self.index_add_patch(&mut program);
+            return self.fuse_cuda_maps(program).canonical();
+        }
         let mut nested = self.clone();
         nested.schedule_nested_contractions(outputs);
+        nested.unnest_where_mma_lost(self, outputs);
         // the attention backward as one kernel per key block, in every
         // variant alike (its dQ half is a zero fill the kernel adds to)
-        if let Some(plan) = nested.attn_bwd_plan(outputs) {
-            let mut fused = nested.clone();
-            fused.attn_bwd_schedule(&plan);
-            let mut program = fused.to_cuda_variant_scheduled(outputs, variant);
-            if fused.attn_bwd_patch(&plan, &mut program, variant) {
-                return program.canonical();
+        // (every layer's: a plan that fails to patch keeps its plain
+        // kernels, which the schedule still lowers correctly)
+        let plans = nested.attn_bwd_plans(outputs);
+        if !plans.is_empty() {
+            let mut active = plans;
+            loop {
+                let mut fused = nested.clone();
+                for plan in &active {
+                    fused.attn_bwd_schedule(plan);
+                }
+                let mut program = fused.to_cuda_variant_scheduled(outputs, variant);
+                let ok: Vec<bool> = active
+                    .iter()
+                    .map(|plan| fused.attn_bwd_patch(plan, &mut program, variant))
+                    .collect();
+                let patched = ok.iter().filter(|&&b| b).count();
+                if std::env::var_os("TANG_ATTN_DEBUG").is_some() {
+                    eprintln!("attn_bwd: {} plans, {patched} patched", active.len());
+                }
+                if patched == 0 {
+                    break;
+                }
+                if patched == active.len() {
+                    fused.index_add_patch(&mut program);
+                    return fused.fuse_cuda_maps(program).canonical();
+                }
+                // Re-schedule with only the plans that succeeded so no
+                // unpatched layer is left untiled/half-scheduled.
+                active = active
+                    .into_iter()
+                    .zip(ok)
+                    .filter_map(|(p, keep)| keep.then_some(p))
+                    .collect();
             }
         }
-        nested.to_cuda_variant_scheduled(outputs, variant)
+        let mut program = nested.to_cuda_variant_scheduled(outputs, variant);
+        nested.index_add_patch(&mut program);
+        nested.fuse_cuda_maps(program).canonical()
+    }
+
+    /// Undo the nesting of contractions (see
+    /// [`schedule_nested_contractions`](Self::schedule_nested_contractions))
+    /// in tiles that lowered to `mma` before it and no longer do: the
+    /// nested form only pays where the tile can recompute it per block on
+    /// tensor cores (a spin model's [1,16,1024,48] frame projection turned
+    /// six readers into scalar code, 10x slower). `before` is the graph
+    /// before nesting. `TANG_NEST_ANY=1`: keep every nesting.
+    fn unnest_where_mma_lost(&mut self, before: &TensorGraph, outputs: &[TensorId]) {
+        if std::env::var("TANG_NEST_ANY").ok().as_deref() == Some("1") {
+            return;
+        }
+        let n = self.nodes.len();
+        let newly: Vec<usize> = (0..n)
+            .filter(|&i| self.nodes[i].inline && !before.nodes[i].inline && self.comp_at(i).is_some_and(|c| c.monoid.is_some()))
+            .collect();
+        if newly.is_empty() {
+            return;
+        }
+        let live = self.live(outputs);
+        let mut undo: Vec<usize> = Vec::new();
+        for r in (0..n).filter(|&r| live[r] && !self.nodes[r].inline && self.nodes[r].tile.0 > 0) {
+            let mine: Vec<usize> = self.inline_closure(r).into_iter().filter(|j| newly.contains(j)).collect();
+            if mine.is_empty() || mine.iter().all(|j| undo.contains(j)) {
+                continue;
+            }
+            if self.cuda_mma_kernel(r, &self.kernel_reads(r)).is_some() {
+                continue;
+            }
+            if before.cuda_mma_kernel(r, &before.kernel_reads(r)).is_none() {
+                continue;
+            }
+            undo.extend(mine);
+        }
+        if std::env::var_os("TANG_ATTN_DEBUG").is_some() {
+            eprintln!("nest: {} nested, {} undone ({undo:?})", newly.len(), undo.len());
+        }
+        for j in undo {
+            self.nodes[j].inline = before.nodes[j].inline;
+            self.nodes[j].tile = before.nodes[j].tile;
+            self.nodes[j].split = before.nodes[j].split;
+        }
     }
 
     /// [`to_cuda_variant`](Self::to_cuda_variant) for a graph scheduled by
@@ -2162,7 +3291,20 @@ impl TensorGraph {
                         (n_tiles * threads) as u32
                     };
                 }
-                None => k.source = wgsl_to_cuda(&k.source, k.workgroup_size),
+                None => {
+                    let special = self
+                        .cuda_transpose_map_kernel(root, &reads)
+                        .or_else(|| self.cuda_reduction_kernel(root, &reads));
+                    if let Some(src) = special {
+                        k.source = src;
+                        let threads = src_define(&k.source, "TANG_THREADS");
+                        let n_tiles = src_define(&k.source, "TANG_TILES");
+                        k.workgroup_size = threads as u32;
+                        k.count = (n_tiles * threads) as u32;
+                    } else {
+                        k.source = wgsl_to_cuda(&k.source, k.workgroup_size);
+                    }
+                }
             }
         }
         program.canonical()
@@ -2992,6 +4134,10 @@ impl TensorGraph {
         reads: &[usize],
         sh: FlashShape,
     ) -> Option<String> {
+        // `TANG_NO_FLASH=1`: attention as scalar f32 kernels (a precision check)
+        if std::env::var_os("TANG_NO_FLASH").is_some() {
+            return None;
+        }
         let f = self.flash_tile(root, reads)?;
         let c = self.comp_at(root)?;
         let rc = self.comp_at(f.red_node)?;
@@ -3620,7 +4766,7 @@ impl TensorGraph {
             )
             .unwrap();
             // the row max in log2 units (exp2 below)
-            writeln!(s, "    float m_row[2] = {{-1.0e30f, -1.0e30f}};").unwrap();
+            writeln!(s, "    float m_row[2] = {{-3.0e38f, -3.0e38f}};").unwrap();
             writeln!(s, "    float l_row[2] = {{0.0f, 0.0f}};").unwrap();
             writeln!(s, "    unsigned it = 0u;").unwrap();
             writeln!(s, "    for (unsigned c = c_lo; c < c_hi; c++, it++) {{").unwrap();
@@ -3646,7 +4792,7 @@ impl TensorGraph {
             writeln!(s, "        #pragma unroll").unwrap();
             writeln!(s, "        for (int h = 0; h < 2; h++) {{").unwrap();
             row_coords(&mut s, "            ", "wrow + gq + 8u * h");
-            writeln!(s, "            float mloc = -1.0e30f;").unwrap();
+            writeln!(s, "            float mloc = -3.0e38f;").unwrap();
             writeln!(s, "            #pragma unroll").unwrap();
             writeln!(s, "            for (int j = 0; j < {nsf}; j++)").unwrap();
             writeln!(s, "            #pragma unroll").unwrap();
@@ -3685,7 +4831,7 @@ impl TensorGraph {
                 );
                 writeln!(
                     s,
-                    "                float v = (jj < {}u) ? ({}) * 1.4426950408889634f : -1.0e30f;",
+                    "                float v = (jj < {}u) ? ({}) * 1.4426950408889634f : -3.0e38f;",
                     f.n_keys, o[0]
                 )
                 .unwrap();
@@ -3704,12 +4850,13 @@ impl TensorGraph {
             )
             .unwrap();
             writeln!(s, "            float m_new = fmaxf(m_row[h], mloc);").unwrap();
-            writeln!(s, "            float alpha = exp2f(m_row[h] - m_new);").unwrap();
+            writeln!(s, "            bool valid = m_new > -1.0e29f;").unwrap();
+            writeln!(s, "            float alpha = valid ? exp2f(m_row[h] - m_new) : 0.0f;").unwrap();
             writeln!(s, "            float lsum = 0.0f;").unwrap();
             writeln!(s, "            #pragma unroll").unwrap();
             writeln!(s, "            for (int j = 0; j < {nsf}; j++)").unwrap();
             writeln!(s, "            #pragma unroll").unwrap();
-            writeln!(s, "            for (int e = 0; e < 2; e++) {{ float p = exp2f(sc[j][2 * h + e] - m_new); sc[j][2 * h + e] = p; lsum += p; }}").unwrap();
+            writeln!(s, "            for (int e = 0; e < 2; e++) {{ float p = valid ? exp2f(sc[j][2 * h + e] - m_new) : 0.0f; sc[j][2 * h + e] = p; lsum += p; }}").unwrap();
             writeln!(
                 s,
                 "            l_row[h] = l_row[h] * alpha + lsum; m_row[h] = m_new;"
@@ -4166,7 +5313,8 @@ impl TensorGraph {
             )
             .unwrap();
             writeln!(s, "            float m_new = fmaxf(m_row[h], mloc);").unwrap();
-            writeln!(s, "            float alpha = expf(m_row[h] - m_new);").unwrap();
+            writeln!(s, "            bool valid = m_new > -1.0e29f;").unwrap();
+            writeln!(s, "            float alpha = valid ? expf(m_row[h] - m_new) : 0.0f;").unwrap();
             writeln!(s, "            float lsum = 0.0f;").unwrap();
             writeln!(s, "            #pragma unroll").unwrap();
             writeln!(s, "            for (int j = 0; j < {nsf}; j++)").unwrap();
@@ -4174,7 +5322,7 @@ impl TensorGraph {
             writeln!(s, "            for (int e = 0; e < 2; e++) {{").unwrap();
             writeln!(
             s,
-            "                float p = expf(sc[j][2 * h + e] - m_new); sc[j][2 * h + e] = p; lsum += p;"
+            "                float p = valid ? expf(sc[j][2 * h + e] - m_new) : 0.0f; sc[j][2 * h + e] = p; lsum += p;"
         )
         .unwrap();
             writeln!(s, "            }}").unwrap();
@@ -4334,7 +5482,7 @@ impl TensorGraph {
             .unwrap();
             writeln!(
                 s,
-                "            sc_g[g][h] = expf(mg - mx); l += lg * sc_g[g][h];"
+                "            sc_g[g][h] = (mx > -1.0e29f && mg > -1.0e29f) ? expf(mg - mx) : 0.0f; l += lg * sc_g[g][h];"
             )
             .unwrap();
             writeln!(s, "        }}").unwrap();
@@ -4357,6 +5505,11 @@ impl TensorGraph {
         writeln!(
             s,
             "        float m_v = m_row[r / 2], l_v = l_row[r / 2], acc_v = o[j][r];"
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "        if (l_v <= 0.0f) {{ m_v = 0.0f; l_v = 1.0f; acc_v = 0.0f; }}"
         )
         .unwrap();
         writeln!(s, "        if (ii < {}u) {{", f.m).unwrap();
@@ -4478,4 +5631,226 @@ mod tests {
             "stage_0[idx * 64u + 1u]"
         );
     }
+
+    #[test]
+    fn to_cuda_non_native_keeps_f32_and_canonical() {
+        use super::super::wgsl::canonical_source;
+        use super::super::{Dim, Format, Monoid, TensorGraph};
+        use tang::Scalar;
+        // 128x64 attention forward + backward (scores 128x128 > dV 128x64 so FA-2 backward matches)
+        let n = 128usize;
+        let d = 64usize;
+        let mut g = TensorGraph::new();
+        let q = g.input(&[n, d]);
+        let k = g.input(&[n, d]);
+        let v = g.input(&[n, d]);
+        let qm = g.map(&[q], |x| x[0] * tang_expr::ExprId::from_f64(1.01)).unwrap();
+        let km = g.map(&[k], |x| x[0] * tang_expr::ExprId::from_f64(0.99)).unwrap();
+        let vm = g.map(&[v], |x| x[0] * tang_expr::ExprId::from_f64(1.02)).unwrap();
+        let kt = g.transpose(km, &[1, 0]).unwrap();
+        let scores = g.matmul(qm, kt).unwrap();
+        let scores = g.map(&[scores], |x| x[0] * tang_expr::ExprId::from_f64(0.125)).unwrap();
+        let m = g.reduce(scores, 1, Monoid::max()).unwrap();
+        let mb = g.broadcast(m, &[Dim::Fixed(n), Dim::Fixed(n)]).unwrap();
+        let p = g.map(&[scores, mb], |x| (x[0] - x[1]).exp()).unwrap();
+        let l = g.reduce(p, 1, Monoid::sum()).unwrap();
+        let o = g.matmul(p, vm).unwrap();
+        let lb = g.broadcast(l, &[Dim::Fixed(n), Dim::Fixed(d)]).unwrap();
+        let out = g.map(&[o, lb], |x| x[0] / x[1]).unwrap();
+        let loss = g.reduce(out, 1, Monoid::sum()).unwrap();
+        let loss = g.reduce(loss, 0, Monoid::sum()).unwrap();
+        let grads = g.backward(loss, &[q, k, v]).unwrap();
+        let outs = vec![loss, grads[0], grads[1], grads[2]];
+        let (cg, outs) = g.substitute_maps(&outs);
+        let (cg, outs) = cg.stabilize_softmax(&outs);
+        let (cg, outs) = cg.eliminate_common(&outs);
+        let (cg, outs) = cg.merge_siblings(&outs);
+        let (cg, outs) = cg.relayout(&outs);
+        let (cg, outs) = cg.merge_reduce_dims(&outs);
+        let (mut cg, outs) = cg.split_reduce_dims(&outs);
+        cg.schedule_auto(&outs);
+
+        // Non-native (f32 reference) must keep every buffer F32, skip FA-2, and canonicalize all sources.
+        let prog_ref = cg.to_cuda_with(&outs, false);
+        assert!(
+            prog_ref.buffers.iter().all(|b| b.format == Format::F32),
+            "to_cuda_with(..., false) mutated buffer storage formats away from F32"
+        );
+        assert!(
+            !prog_ref.kernels.iter().any(|k| k.source.contains("dqp = ")),
+            "to_cuda_with(..., false) should not emit fused FA-2 backward"
+        );
+        for k in &prog_ref.kernels {
+            assert_eq!(k.source, canonical_source(&k.source), "non-canonical kernel source");
+        }
+        // Native lowering must emit FA-2 backward, default operand buffers to F32, and canonicalize.
+        let prog_nat = cg.to_cuda_with(&outs, true);
+        assert!(
+            prog_nat.kernels.iter().any(|k| k.source.contains("dqp = ")),
+            "native to_cuda should emit fused FA-2 backward"
+        );
+        assert!(
+            prog_nat.buffers.iter().all(|b| b.format == Format::F32),
+            "native to_cuda defaulted operand buffers away from F32"
+        );
+        for k in &prog_nat.kernels {
+            assert_eq!(k.source, canonical_source(&k.source), "non-canonical native kernel source");
+        }
+    }
+
+    fn tf(r: usize, cs: &[(usize, i64)]) -> super::super::Form {
+        let mut f = super::super::Form::zero(r);
+        for &(d, c) in cs {
+            f.coefs[d] = c;
+        }
+        f
+    }
+    fn tv(_r: usize, forms: Vec<super::super::Form>) -> super::super::View {
+        super::super::View { forms, guard: false, gather: None }
+    }
+
+    /// A weight gradient summed over two dims (batch, sequence) flattens
+    /// to one k axis and lowers to the tensor-core tile, epilogue included.
+    #[test]
+    fn cuda_multired_wgrad_tiles() {
+        use super::super::{Arg, Monoid, TensorGraph};
+        let mut g = TensorGraph::new();
+        let a = g.input(&[64, 17, 32]);
+        let b = g.input(&[17, 32, 48]);
+        let acc = g.input(&[64, 48]);
+        let r = 4usize;
+        let args = vec![
+            Arg { src: a, view: tv(r, vec![tf(r, &[(0, 1)]), tf(r, &[(2, 1)]), tf(r, &[(3, 1)])]) },
+            Arg { src: b, view: tv(r, vec![tf(r, &[(2, 1)]), tf(r, &[(3, 1)]), tf(r, &[(1, 1)])]) },
+        ];
+        let wg = g.comp(&[64, 48], &[17, 32], args, Some(Monoid::sum()), |v| vec![v[0] * v[1]]).unwrap();
+        let out = g.map(&[wg, acc], |v| v[0] + v[1]).unwrap();
+        let (mut g, outs) = g.substitute_maps(&[out]);
+        g.schedule_auto(&outs);
+        let prog = g.to_cuda_with(&outs, true);
+        assert!(
+            prog.kernels.iter().any(|k| k.source.contains("mma (TF32) tile")),
+            "multi-dim wgrad should lower to the mma tile: {:?}",
+            prog.kernels.iter().map(|k| k.source.lines().next().unwrap_or("")).collect::<Vec<_>>()
+        );
+        for k in &prog.kernels {
+            assert_eq!(k.source, super::super::wgsl::canonical_source(&k.source));
+        }
+    }
+
+    /// A generic reduction (not a bilinear contraction) lowers to the
+    /// native CUDA reduction: workgroup per point, warp shuffles.
+    #[test]
+    fn cuda_generic_reduction_is_native() {
+        use super::super::{Arg, Monoid, TensorGraph};
+        let mut g = TensorGraph::new();
+        let x = g.input(&[32, 512]);
+        let args = vec![Arg { src: x, view: tv(2, vec![tf(2, &[(0, 1)]), tf(2, &[(1, 1)])]) }];
+        let s = g.comp(&[32], &[512], args, Some(Monoid::sum()), |v| vec![v[0] * v[0]]).unwrap();
+        let (mut g, outs) = g.substitute_maps(&[s]);
+        g.schedule_auto(&outs);
+        let prog = g.to_cuda_with(&outs, true);
+        assert!(
+            prog.kernels.iter().any(|k| k.source.starts_with("// tang native reduction")),
+            "generic sum should use the native reduction: {:?}",
+            prog.kernels.iter().map(|k| k.source.lines().next().unwrap_or("")).collect::<Vec<_>>()
+        );
+        let k = prog.kernels.iter().find(|k| k.source.starts_with("// tang native reduction")).unwrap();
+        assert!(k.source.contains("__shfl_down_sync") && k.source.contains("tang_wred"));
+    }
+
+    /// A pointwise map transposing [R..., V] to [V, R...] lowers to the
+    /// tiled transpose kernel.
+    #[test]
+    fn cuda_transpose_map_is_tiled() {
+        use super::super::{Arg, TensorGraph};
+        let mut g = TensorGraph::new();
+        let x = g.input(&[7, 13, 64]);
+        let r = 3usize;
+        let arg = Arg { src: x, view: tv(r, vec![tf(r, &[(1, 1)]), tf(r, &[(2, 1)]), tf(r, &[(0, 1)])]) };
+        let y = g.comp(&[64, 7, 13], &[], vec![arg], None, |v| vec![v[0] * v[0]]).unwrap();
+        let (mut g, outs) = g.substitute_maps(&[y]);
+        g.schedule_auto(&outs);
+        let prog = g.to_cuda_with(&outs, true);
+        assert!(
+            prog.kernels.iter().any(|k| k.source.starts_with("// tang transpose-map")),
+            "transpose map should use the tiled transpose: {:?}",
+            prog.kernels.iter().map(|k| k.source.lines().next().unwrap_or("")).collect::<Vec<_>>()
+        );
+    }
+
+    /// A cheap multi-use map feeding only tiled reductions is recomputed in
+    /// their staged operands instead of being written to its own buffer.
+    #[test]
+    fn cuda_staged_map_is_inlined() {
+        use super::super::TensorGraph;
+        let mut g = TensorGraph::new();
+        let x = g.input(&[128, 256]);
+        let w = g.input(&[256, 48]);
+        let dy = g.input(&[128, 48]);
+        let m = g.map(&[x], |v| v[0] * tang_expr::with_graph(|h| h.lit(3.0))).unwrap();
+        let y = g.matmul(m, w).unwrap();
+        let mt = g.transpose(m, &[1, 0]).unwrap();
+        let dw = g.matmul(mt, dy).unwrap();
+        let outs = [y, dw];
+        g.schedule_auto(&outs);
+        assert!(g.nodes()[m.index()].inline, "multi-use staged map should be inlined");
+    }
+
+    /// Independent same-shape pointwise maps lower natively and fuse
+    /// into one multi-output kernel (the second map in `writes`).
+    #[test]
+    fn cuda_maps_fuse_into_multi_output() {
+        use super::super::TensorGraph;
+        let mut g = TensorGraph::new();
+        let x = g.input(&[64, 128]);
+        let y = g.input(&[64, 128]);
+        let a = g.map(&[x], |v| v[0] * tang_expr::with_graph(|h| h.lit(2.0))).unwrap();
+        let b = g.map(&[y], |v| v[0] + tang_expr::with_graph(|h| h.lit(3.0))).unwrap();
+        let s = g.reduce(a, 1, super::super::Monoid::sum()).unwrap();
+        let (mut g, outs) = g.substitute_maps(&[a, b, s]);
+        g.schedule_auto(&outs);
+        let prog = g.to_cuda_with(&outs, true);
+        let fused: Vec<_> = prog
+            .kernels
+            .iter()
+            .filter(|k| k.source.starts_with("// tang native map (CUDA)"))
+            .collect();
+        assert!(
+            fused.iter().any(|k| k.writes.len() == 1),
+            "two same-shape maps should fuse into one multi-output kernel; kernels {:?}",
+            prog.kernels.iter().map(|k| (k.source.lines().next().unwrap_or(""), k.writes.len())).collect::<Vec<_>>()
+        );
+        // the fused kernel writes a and b, the reduction reads them
+        assert!(fused.iter().any(|k| k.writes.len() == 1 && k.source.contains("o1[g]")));
+    }
+
+    /// A gathered/guarded reduction lowers natively (checked reads and
+    /// gathered index shift).
+    #[test]
+    fn cuda_gathered_reduction_is_native() {
+        use super::super::{Arg, Gather, Monoid, TensorGraph};
+        let mut g = TensorGraph::new();
+        let v = g.input(&[10, 4]);
+        let tok = g.input(&[16]);
+        let r = 2usize;
+        let varg = Arg {
+            src: v,
+            view: super::super::View {
+                forms: vec![tf(r, &[]), tf(r, &[(1, 1)])],
+                guard: true,
+                gather: Some(Gather { arg: 1, coefs: vec![1, 0] }),
+            },
+        };
+        let targ = Arg { src: tok, view: tv(r, vec![tf(r, &[(0, 1)])]) };
+        let out = g
+            .comp(&[16], &[4], vec![varg, targ], Some(Monoid::sum()), |x| vec![x[0]])
+            .unwrap();
+        let (mut g, outs) = g.substitute_maps(&[out]);
+        g.schedule_auto(&outs);
+        let prog = g.to_cuda_with(&outs, true);
+        let k = prog.kernels.iter().find(|k| k.source.starts_with("// tang native reduction")).expect("native reduction");
+        assert!(k.source.contains("rintf") && k.source.contains("0.0f;"), "gathered guarded load expected");
+    }
+
 }

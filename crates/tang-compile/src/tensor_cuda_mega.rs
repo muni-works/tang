@@ -84,17 +84,27 @@ pub struct MegaOpts {
     pub trace: bool,
 }
 
-/// Stages small enough to replicate: at most `dup` blocks and not
-/// reading their own output (so every block writing the same values is
-/// harmless).
+/// Stages small enough to replicate: at most `dup` blocks, not reading
+/// their own output and not accumulating into it (so every block writing
+/// the same values is harmless). An `atomicAdd` scatter (the index-add
+/// embedding gradient, the attention backward's dQ) run by every block
+/// would add its values once per block.
 pub fn replicated(stages: &[MegaStage], dup: u32) -> Vec<bool> {
     stages
         .iter()
         .map(|st| {
             let (r, w) = split(&st.args);
-            st.blocks <= dup && !r.contains(&w)
+            st.blocks <= dup && !r.contains(&w) && !accumulates(st.source)
         })
         .collect()
+}
+
+/// Whether a kernel's source read-modify-writes global memory (atomics,
+/// `red.global`, bulk async adds): its effect depends on how often it runs.
+pub fn accumulates(source: &str) -> bool {
+    ["atomicAdd", "atomicSub", "atomicMax", "atomicMin", "atomicExch", "atomicCAS", "atomicInc", "atomicAnd", "atomicOr", "atomicXor", "red.global", "red.add", "tang_bulk_add"]
+        .iter()
+        .any(|p| source.contains(p))
 }
 
 /// The phase of each kernel: one past the latest earlier kernel it has a
@@ -467,6 +477,23 @@ mod tests {
         // a replicated one-block producer lets its reader share its phase
         let s = [st(&[10, 1], 1), st(&[1, 2], 4)];
         assert_eq!(phases(&s, &replicated(&s, 1)), vec![vec![0, 1]]);
+    }
+
+    #[test]
+    fn accumulating_stage_is_never_replicated() {
+        // a one-block atomicAdd scatter: replicated, every block would add
+        let add = MegaStage {
+            source: "extern \"C\" __global__ void main0(const float* __restrict__ b0, float* __restrict__ out, unsigned count) {\n    atomicAdd(out + threadIdx.x, b0[threadIdx.x]);\n}\n",
+            threads: 128,
+            blocks: 1,
+            count: 128,
+            args: vec![10, 1],
+        };
+        let s = [add, st(&[1, 2], 4)];
+        assert_eq!(replicated(&s, 1), vec![false, false]);
+        // its reader then waits for a grid barrier
+        assert_eq!(phases(&s, &replicated(&s, 1)), vec![vec![0], vec![1]]);
+        assert!(!accumulates(st(&[10, 1], 1).source));
     }
 
     #[test]

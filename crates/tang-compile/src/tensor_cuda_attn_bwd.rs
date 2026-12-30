@@ -105,6 +105,16 @@ struct Plan {
     zero: Option<super::super::Form>,
 }
 
+/// Shared memory per block the kernel may use: variants past MMA_SHAPES
+/// exist only on Hopper (227 KB); the rest must fit an sm_86's 99 KB.
+fn attn_smem_cap(variant: Option<usize>) -> usize {
+    match variant {
+        _ if super::cuda_sm() >= 90 => 227 * 1024,
+        Some(v) if v >= super::MMA_SHAPES.len() => 227 * 1024,
+        _ => 99 * 1024,
+    }
+}
+
 fn trace<T>(k: u32) -> Option<T> {
     if std::env::var_os("TANG_ATTN_DEBUG").is_some() {
         eprintln!("attn_bwd: rejected at {k}");
@@ -249,7 +259,7 @@ fn wgmma_rs(n: usize, tb: bool) -> String {
 }
 
 impl TensorGraph {
-    fn kernel_reads(&self, root: usize) -> Vec<usize> {
+    pub(crate) fn kernel_reads(&self, root: usize) -> Vec<usize> {
         self.inline_closure(root)
             .into_iter()
             .filter(|&j| {
@@ -373,12 +383,36 @@ impl TensorGraph {
     /// The fused attention-backward group in `outputs`' program, if any
     /// (see the module docs). `self` is scheduled for the CUDA lowering
     /// (nested contractions inlined). `TANG_NO_ATTN_BWD=1` turns it off.
+    #[allow(dead_code)]
     pub(crate) fn attn_bwd_plan(&self, outputs: &[TensorId]) -> Option<AttnBwd> {
+        self.attn_bwd_plan_except(outputs, &[])
+    }
+
+    /// Every attention backward of the graph (one per layer), each found
+    /// as [`attn_bwd_plan`](Self::attn_bwd_plan) does, none sharing a node
+    /// with another. `TANG_ATTN_BWD_FIRST=1`: the first only (the old rule).
+    pub(crate) fn attn_bwd_plans(&self, outputs: &[TensorId]) -> Vec<AttnBwd> {
+        let first = std::env::var("TANG_ATTN_BWD_FIRST").ok().as_deref() == Some("1");
+        let mut plans: Vec<AttnBwd> = Vec::new();
+        let mut used: Vec<usize> = Vec::new();
+        while let Some(p) = self.attn_bwd_plan_except(outputs, &used) {
+            used.extend([p.root, p.red, p.dq]);
+            used.extend(p.dq_epi);
+            used.extend(&p.nested_nodes);
+            plans.push(p);
+            if first {
+                break;
+            }
+        }
+        plans
+    }
+
+    fn attn_bwd_plan_except(&self, outputs: &[TensorId], used: &[usize]) -> Option<AttnBwd> {
         if std::env::var("TANG_NO_ATTN_BWD").ok().as_deref() == Some("1") {
             return None;
         }
         let live = self.live(outputs);
-        for root in (0..self.nodes.len()).filter(|&i| live[i] && !self.nodes[i].inline) {
+        for root in (0..self.nodes.len()).filter(|&i| live[i] && !self.nodes[i].inline && !used.contains(&i)) {
             if std::env::var_os("TANG_ATTN_DEBUG").is_some() {
                 if let Some(c) = self.comp_at(root) {
                     eprintln!(
@@ -407,8 +441,30 @@ impl TensorGraph {
                 .filter(|a| self.nodes[a.src.n()].inline && self.comp_at(a.src.n()).is_some())
                 .map(|a| a.src.n())
                 .collect();
-            for dq in (0..self.nodes.len()).filter(|&i| live[i] && i != red && i != root) {
+            if used.contains(&red) {
+                continue;
+            }
+            if std::env::var_os("TANG_ATTN_DEBUG").is_some() {
+                let args: Vec<(usize, bool, bool)> = rc
+                    .args
+                    .iter()
+                    .map(|a| (a.src.n(), self.nodes[a.src.n()].inline, self.comp_at(a.src.n()).is_some()))
+                    .collect();
+                eprintln!("attn_bwd: root {root} red {red} args (node, inline, comp) {args:?}");
+            }
+            for dq in (0..self.nodes.len()).filter(|&i| live[i] && i != red && i != root && !used.contains(&i)) {
                 let Some(qc) = self.comp_at(dq) else { continue };
+                if std::env::var_os("TANG_ATTN_DEBUG").is_some() && qc.args.iter().any(|a| maps.contains(&a.src.n())) {
+                    eprintln!(
+                        "attn_bwd: dq candidate {dq} red {:?} tuple {} outs {} monoid {:?} inline {} tile {:?}",
+                        qc.red.iter().map(|d| d.n()).collect::<Vec<_>>(),
+                        qc.tuple,
+                        qc.body_outs.len(),
+                        qc.monoid.as_ref().map(super::super::Monoid::kind),
+                        self.nodes[dq].inline,
+                        self.nodes[dq].tile
+                    );
+                }
                 if qc.red.len() != 1
                     || qc.tuple != 0
                     || qc.body_outs.len() != 1
@@ -447,7 +503,9 @@ impl TensorGraph {
                 }
                 let is_out = |j: usize| outputs.iter().any(|o| o.n() == j);
                 let mut bf16_bufs = Vec::new();
-                if std::env::var("TANG_ATTN_F32_OPS").is_err() {
+                // f32 operand buffers by default (TANG_ATTN_BF16_OPS=1: bf16,
+                // ~12 % faster at 125M, 10x the loss difference)
+                if std::env::var("TANG_ATTN_BF16_OPS").ok().as_deref() == Some("1") {
                     for &n in &nested_nodes {
                         for a in &self.comp_at(n).unwrap().args {
                             let st = self.storage(a.src).n();
@@ -472,8 +530,29 @@ impl TensorGraph {
                 let mut g = self.clone();
                 g.attn_bwd_schedule(&plan);
                 let reads = g.kernel_reads(root);
-                if g.attn_bwd_build(root, red, dq, &reads).is_some() {
-                    return Some(plan);
+                // accepted only when the kernel the patch falls back to (64
+                // keys, mma.sync, the smallest cap of any variant) is
+                // generated: a plan whose patch fails would leave its layer
+                // scheduled for the fused kernel but untiled
+                let cap = attn_smem_cap(Some(0));
+                if let Some(bp) = g.attn_bwd_build(root, red, dq, &reads, cap) {
+                    let mut reads = reads;
+                    for st in &bp.stages {
+                        if let Some((_, _, bufs)) = g.map_stage(st, red) {
+                            for b in bufs {
+                                if !reads.contains(&b) {
+                                    reads.push(b);
+                                }
+                            }
+                        }
+                    }
+                    if g
+                        .cuda_attn_bwd_kernel(root, red, dq, &reads, BJS[0], cap, false, false)
+                        .is_some()
+                    {
+                        return Some(plan);
+                    }
+                    let _ = trace::<()>(20);
                 }
             }
         }
@@ -540,14 +619,21 @@ impl TensorGraph {
         let Some(qi) = program.kernels.iter().position(|k| k.node.index() == p.dq) else {
             return false;
         };
+        if !program.kernels[ki].writes.is_empty() || !program.kernels[qi].writes.is_empty() {
+            return false;
+        }
         let reads: Vec<usize> = program.kernels[ki]
             .reads
             .iter()
             .map(|t| t.index())
             .collect();
+        if reads.contains(&p.dq) {
+            return false;
+        }
+        let cap = attn_smem_cap(variant);
         // staged maps (dO/l) are evaluated from their own buffers: those
         // join the bindings and the map's kernel goes away
-        let Some(plan) = self.attn_bwd_build(p.root, p.red, p.dq, &reads) else {
+        let Some(plan) = self.attn_bwd_build(p.root, p.red, p.dq, &reads, cap) else {
             return false;
         };
         let mut reads = reads;
@@ -563,13 +649,6 @@ impl TensorGraph {
             }
         }
         let bj = BJS[variant.unwrap_or(0) % BJS.len()];
-        // variants past MMA_SHAPES exist only on Hopper (227 KB of shared
-        // memory per block); the rest must fit an sm_86's 99 KB
-        let cap = match variant {
-            _ if super::cuda_sm() >= 90 => 227 * 1024,
-            Some(v) if v >= super::MMA_SHAPES.len() => 227 * 1024,
-            _ => 99 * 1024,
-        };
         // Hopper variants: every third one the wgmma kernel (two warpgroups
         // of 64 keys), the others mma.sync at 64 or 128 keys
         let hv = variant
@@ -591,28 +670,71 @@ impl TensorGraph {
         else {
             return false;
         };
-        let mut zk = program.kernels.remove(qi);
+        // Order: the zero fill, then the fused kernel, both after every
+        // producer of what the fused kernel reads and before every reader
+        // of dQ (dQ's own kernel may have sat before the kv tile's, with a
+        // dQ reader in between). Decided before anything moves: a program
+        // no position satisfies keeps its plain kernels.
+        let dq_id = TensorId(p.dq as u32);
+        let producer = |t: usize| {
+            program
+                .kernels
+                .iter()
+                .rposition(|k| k.outputs().any(|o| o.index() == t))
+        };
+        let prod_max = reads
+            .iter()
+            .filter_map(|&j| producer(j))
+            .filter(|&i| i != ki && i != qi)
+            .max();
+        let first_reader = program
+            .kernels
+            .iter()
+            .enumerate()
+            .filter(|&(i, k)| i != ki && i != qi && k.reads.contains(&dq_id))
+            .map(|(i, _)| i)
+            .min();
+        // insert before original index `at` (skipping ki and qi themselves)
+        let at = match first_reader {
+            Some(r) if r < ki => r,
+            _ => ki,
+        };
+        if prod_max.is_some_and(|m| m >= at) {
+            return false;
+        }
+        let mut zk = program.kernels[qi].clone();
         let points = zk.points as usize;
         zk.source = format!(
             "// Auto-generated by tang-compile: zero fill (dQ accumulator)\n#define TANG_THREADS 256\nextern \"C\" __global__ void __launch_bounds__(256) main0(float* __restrict__ out, unsigned count) {{\n    unsigned i = blockIdx.x * 256u + threadIdx.x;\n    if (i < {points}u) out[i] = 0.0f;\n    (void)count;\n}}\n"
         );
         zk.reads.clear();
+        zk.writes.clear();
         zk.workgroup_size = 256;
         zk.count = (points.div_ceil(256) * 256) as u32;
-        let ki = program
-            .kernels
-            .iter()
-            .position(|k| k.node.index() == p.root)
-            .unwrap();
-        program.kernels.insert(ki, zk);
-        let k = &mut program.kernels[ki + 1];
+        let mut k = program.kernels[ki].clone();
         k.source = src;
         k.reads = reads.iter().map(|&j| TensorId(j as u32)).collect();
-        k.reads.push(TensorId(p.dq as u32));
+        // dQ is accumulated (atomicAdd onto the zero fill): an output, bound
+        // read-write after `out`, so hazard tracking orders its readers
+        // after this kernel and not merely after the fill
+        k.writes = vec![dq_id];
         let threads = super::src_define(&k.source, "TANG_THREADS");
         k.workgroup_size = threads as u32;
         let tiles = super::src_define(&k.source, "TANG_TILES");
         k.count = (tiles * threads) as u32;
+        let old = std::mem::take(&mut program.kernels);
+        let mut pair = Some([zk, k]);
+        for (i, kern) in old.into_iter().enumerate() {
+            if i == at {
+                program.kernels.extend(pair.take().unwrap());
+            }
+            if i != ki && i != qi {
+                program.kernels.push(kern);
+            }
+        }
+        if let Some(pk) = pair {
+            program.kernels.extend(pk);
+        }
         // the staged maps' own kernels, unless something else reads them
         for g in gone {
             let used = program
@@ -626,7 +748,14 @@ impl TensorGraph {
         true
     }
 
-    fn attn_bwd_build(&self, root: usize, red: usize, dq: usize, reads: &[usize]) -> Option<Plan> {
+    fn attn_bwd_build(
+        &self,
+        root: usize,
+        red: usize,
+        dq: usize,
+        reads: &[usize],
+        smem_cap: usize,
+    ) -> Option<Plan> {
         let storage = |j: usize| self.storage(TensorId(j as u32)).n();
         let is_buffer = |j: usize| reads.contains(&storage(j));
         let b = self.bilinear_tile(red, reads).or_else(|| trace(21))?;
@@ -904,7 +1033,7 @@ impl TensorGraph {
             .map(|s| (if s.side_i { BI } else { BJS[0] }) * (s.e + PADH) * 2)
             .sum::<usize>()
             + BJS[0] * (BI + PADH) * 2;
-        if smem > 200 * 1024 {
+        if smem > smem_cap {
             return trace(19);
         }
         Some(Plan {
@@ -946,7 +1075,7 @@ impl TensorGraph {
         // warp-specialized (wgmma only): a producer warpgroup stages the
         // query chunks into a ring of NST buffers behind mbarriers
         let ws = ws && wg;
-        let p = self.attn_bwd_build(root, red, dq, reads)?;
+        let p = self.attn_bwd_build(root, red, dq, reads, smem_cap)?;
         // d = 256: the block's two halves take the same 64 keys and half
         // the lanes each (dV, dK, dQ), both computing S and dP
         let cs = p.d > 128;
@@ -1102,8 +1231,9 @@ impl TensorGraph {
             .iter()
             .map(|&j| format!("const {}* __restrict__ b{j}", elem(j)))
             .collect();
-        params.push(format!("const float* b{}", p.dq_node));
         params.push(format!("{}* __restrict__ out", elem(root)));
+        // dQ: a further output of the launch (`WgslKernel::writes`), after `out`
+        params.push(format!("float* __restrict__ b{}", p.dq_node));
         params.push("unsigned count".into());
         writeln!(
             s,
@@ -1112,7 +1242,7 @@ impl TensorGraph {
         )
         .unwrap();
         writeln!(s, "    (void)count;").unwrap();
-        writeln!(s, "    float* dqp = (float*)b{};", p.dq_node).unwrap();
+        writeln!(s, "    float* dqp = b{};", p.dq_node).unwrap();
         if wg {
             writeln!(
                 s,

@@ -1110,7 +1110,7 @@ impl TensorGraph {
                 "    for (int j = 0; j < {nof}; j++) for (int r = 0; r < 4; r++) o[j][r] = 0.0f;"
             ),
         );
-        w(s, "    float m_row[2] = {-1.0e30f, -1.0e30f};".into());
+        w(s, "    float m_row[2] = {-3.0e38f, -3.0e38f};".into());
         w(s, "    float l_row[2] = {0.0f, 0.0f};".into());
         w(
             s,
@@ -1150,7 +1150,7 @@ impl TensorGraph {
         w(s, "        #pragma unroll".into());
         w(s, "        for (int h = 0; h < 2; h++) {".into());
         row_coords(s, "            ", "wrow + gq + 8u * h");
-        w(s, "            float mloc = -1.0e30f;".into());
+        w(s, "            float mloc = -3.0e38f;".into());
         w(s, "            #pragma unroll".into());
         w(s, format!("            for (int j = 0; j < {nsf}; j++)"));
         w(s, "            #pragma unroll".into());
@@ -1184,7 +1184,7 @@ impl TensorGraph {
             w(
                 s,
                 format!(
-                    "                float v = (jj < {}u) ? ({}) * 1.4426950408889634f : -1.0e30f;",
+                    "                float v = (jj < {}u) ? ({}) * 1.4426950408889634f : -3.0e38f;",
                     f.n_keys, o[0]
                 ),
             );
@@ -1201,9 +1201,10 @@ impl TensorGraph {
             "            mloc = fmaxf(mloc, __shfl_xor_sync(0xffffffffu, mloc, 2));".into(),
         );
         w(s, "            float m_new = fmaxf(m_row[h], mloc);".into());
+        w(s, "            bool valid = m_new > -1.0e29f;".into());
         w(
             s,
-            "            float alpha = exp2f(m_row[h] - m_new);".into(),
+            "            float alpha = valid ? exp2f(m_row[h] - m_new) : 0.0f;".into(),
         );
         w(s, "            float lsum = 0.0f;".into());
         w(s, "            #pragma unroll".into());
@@ -1212,7 +1213,7 @@ impl TensorGraph {
         // scaled by 2^FP8_SOFTMAX_SHIFT into e4m3's normal range (O and l
         // carry the same factor, which the normalization cancels)
         let sh = super::super::precision::FP8_SOFTMAX_SHIFT;
-        w(s, format!("                float2 pr = tang_e4x2f(tang_f2e4x2(exp2f(sc[j][2 * h] - m_new + {sh}.0f), exp2f(sc[j][2 * h + 1] - m_new + {sh}.0f)));"));
+        w(s, format!("                float2 pr = valid ? tang_e4x2f(tang_f2e4x2(exp2f(sc[j][2 * h] - m_new + {sh}.0f), exp2f(sc[j][2 * h + 1] - m_new + {sh}.0f))) : make_float2(0.0f, 0.0f);"));
         w(
             s,
             "                sc[j][2 * h] = pr.x; sc[j][2 * h + 1] = pr.y; lsum += pr.x + pr.y;"
