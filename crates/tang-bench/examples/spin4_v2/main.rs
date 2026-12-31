@@ -1093,8 +1093,9 @@ fn train(cfg: &Cfg) {
     // `LM_TRAIN_EXACT=1`: the first step's loss on the device against the f64
     // interpreter (from the `LM_LOAD` weights when given), then stop
     let train_exact = std::env::var("LM_TRAIN_EXACT").is_ok();
-    let init = match std::env::var("LM_LOAD") {
-        Ok(p) if train_exact => {
+    // `LM_INIT=path`: start training from weights written by `LM_SAVE`
+    let init = match std::env::var("LM_INIT").or_else(|_| std::env::var("LM_LOAD")) {
+        Ok(p) if train_exact || std::env::var("LM_INIT").is_ok() => {
             let bytes = std::fs::read(p).unwrap();
             let mut vals = bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
             init.iter().map(|v| vals.by_ref().take(v.len()).collect()).collect()
