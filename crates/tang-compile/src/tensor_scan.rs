@@ -140,6 +140,18 @@ pub enum ScanKind {
     },
     /// A fused delta-rule step ([`DeltaStep`]); CUDA decode only.
     Delta(DeltaStep),
+    /// Low-rank transitions, never built densely:
+    /// `S_t = S_{t−1} + P_t·(Q_tᵀ·S_{t−1}) + U_t`, i.e. `A_t = I + P_t·Q_tᵀ`.
+    /// Inputs `[P, Q]` or `[P, Q, U]` with `P, Q [P…, n, r]` and
+    /// `U [P…, n, m]`. Without `U` the state is `[n, n]` and starts from
+    /// the identity (a product of the transitions: moving frames);
+    /// with `U` it starts from 0. Inclusive. A step costs `O(n·m·r)`
+    /// and reads `2·n·r` values instead of `n²`.
+    ///
+    /// **Backward.** `λ_t = G_t + (I + Q_{t+1}·P_{t+1}ᵀ)·λ_{t+1}` is the
+    /// same scan the other way with `P` and `Q` swapped and `U = G`;
+    /// `∂P_t = λ_t·(Q_tᵀ·S_{t−1})ᵀ`, `∂Q_t = S_{t−1}·(P_tᵀ·λ_t)ᵀ`, `∂U = λ`.
+    LowRank,
 }
 
 /// The scalar semiring an affine scan's `A_t ⊗ S_{t−1} ⊕ U_t` is taken in.
@@ -233,7 +245,7 @@ impl Scan {
     pub(super) fn eval(&self, ins: &[&[f64]], shapes: &[Vec<usize>], _out: &[usize]) -> Vec<f64> {
         let ps: &[usize] = match &self.kind {
             ScanKind::Monoid(_) => &shapes[0],
-            ScanKind::Affine { .. } => &shapes[0][..shapes[0].len() - 2],
+            ScanKind::Affine { .. } | ScanKind::LowRank => &shapes[0][..shapes[0].len() - 2],
             ScanKind::Delta(d) => return self.eval_delta(d, ins, shapes),
         };
         let tn = ps[self.dim];
@@ -275,6 +287,42 @@ impl Scan {
                 out
             }
             ScanKind::Delta(_) => unreachable!(),
+            ScanKind::LowRank => {
+                let sp = &shapes[0];
+                let (n, r) = (sp[sp.len() - 2], sp[sp.len() - 1]);
+                let m = shapes.get(2).map_or(n, |su| su[su.len() - 1]);
+                let mut out = vec![0.0; npts * n * m];
+                let mut s = vec![0.0; n * m];
+                let mut w = vec![0.0; r * m];
+                for o in 0..outer {
+                    for i in 0..inner {
+                        s.iter_mut().for_each(|x| *x = 0.0);
+                        if ins.len() < 3 {
+                            (0..n).for_each(|d| s[d * m + d] = 1.0);
+                        }
+                        for step in 0..tn {
+                            let p = (o * tn + order(step)) * inner + i;
+                            let pm = &ins[0][p * n * r..(p + 1) * n * r];
+                            let qm = &ins[1][p * n * r..(p + 1) * n * r];
+                            for k in 0..r {
+                                for c in 0..m {
+                                    w[k * m + c] =
+                                        (0..n).map(|j| qm[j * r + k] * s[j * m + c]).sum();
+                                }
+                            }
+                            for x in 0..n {
+                                for c in 0..m {
+                                    let u = ins.get(2).map_or(0.0, |u| u[(p * n + x) * m + c]);
+                                    s[x * m + c] += u
+                                        + (0..r).map(|k| pm[x * r + k] * w[k * m + c]).sum::<f64>();
+                                }
+                            }
+                            out[p * n * m..(p + 1) * n * m].copy_from_slice(&s);
+                        }
+                    }
+                }
+                out
+            }
             ScanKind::Affine { ring, bands, .. } => {
                 let n = shapes[1][shapes[1].len() - 2];
                 let k = shapes[0][shapes[0].len() - 1];
@@ -323,7 +371,7 @@ impl Scan {
         let s = g.shape(self.inputs[0]);
         match &self.kind {
             ScanKind::Monoid(_) => s.to_vec(),
-            ScanKind::Affine { .. } => s[..s.len() - 2].to_vec(),
+            ScanKind::Affine { .. } | ScanKind::LowRank => s[..s.len() - 2].to_vec(),
             ScanKind::Delta(_) => s[..s.len() - 1].to_vec(),
         }
     }
@@ -544,6 +592,50 @@ impl TensorGraph {
             ring,
             Some(bands.to_vec()),
         )
+    }
+
+    /// The low-rank scan ([`ScanKind::LowRank`]) along `dim`:
+    /// `S_t = (I + P_t·Q_tᵀ)·S_{t−1} + U_t` with `p, q [P…, n, r]`.
+    /// `u [P…, n, m]` starts the state from 0; without it the state is
+    /// `[n, n]` and starts from the identity.
+    pub fn low_rank_scan(
+        &mut self,
+        p: TensorId,
+        q: TensorId,
+        u: Option<TensorId>,
+        dim: usize,
+        reverse: bool,
+    ) -> Result<TensorId, ShapeError> {
+        let (sp, sq) = (self.shape(p).to_vec(), self.shape(q).to_vec());
+        let r = sp.len();
+        let mut so = sp.clone();
+        let ok = r >= 3 && sp == sq && dim < r - 2 && {
+            so[r - 1] = sp[r - 2];
+            u.is_none_or(|u| {
+                let su = self.shape(u).to_vec();
+                let ok = su.len() == r && su[..r - 1] == sp[..r - 1];
+                so = su;
+                ok
+            })
+        };
+        if !ok {
+            return err(format!(
+                "low_rank_scan: P {sp:?}, Q {sq:?}, U {:?}, dim {dim}",
+                u.map(|u| self.shape(u).to_vec())
+            ));
+        }
+        let mut inputs = vec![p, q];
+        inputs.extend(u);
+        Ok(self.push_scan(
+            Scan {
+                inputs,
+                dim,
+                exclusive: false,
+                reverse,
+                kind: ScanKind::LowRank,
+            },
+            so,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1032,6 +1124,178 @@ impl TensorGraph {
                 )?;
                 let mut gs = vec![Some(ga), Some(lam)];
                 gs.resize(sc.inputs.len(), None);
+                Ok(gs)
+            }
+            ScanKind::LowRank => {
+                let (p, qt) = (sc.inputs[0], sc.inputs[1]);
+                let sp = self.shape(p).to_vec();
+                let so = self.shape(out).to_vec();
+                let unit = sc.inputs.len() < 3;
+                let (n, rk, m) = (sp[q], sp[q + 1], so[q + 1]);
+                let r = q + 2;
+                // λ_t = G_t + (I + Q_{t+d}·P_{t+d}ᵀ)·λ_{t+d}
+                let mut f: Vec<Form> = (0..r).map(|x| Form::unit(r, x)).collect();
+                f[dim] = shifted(r, dim, d);
+                let next = |g: &mut Self, src| {
+                    g.comp(
+                        &sp,
+                        &[],
+                        vec![Arg {
+                            src,
+                            view: view(f.clone(), true),
+                        }],
+                        None,
+                        |x| vec![x[0]],
+                    )
+                };
+                let (pn, qn) = (next(self, p)?, next(self, qt)?);
+                let lam = self.low_rank_scan(qn, pn, Some(dy), dim, !sc.reverse)?;
+                // spaces [P…, k, c, j] and [P…, i, k, c]
+                let r3 = q + 3;
+                let pts = |off: i64| {
+                    let mut f: Vec<Form> = (0..q).map(|x| Form::unit(r3, x)).collect();
+                    f[dim] = shifted(r3, dim, off);
+                    f
+                };
+                let at = |mut f: Vec<Form>, a: usize, b: usize| {
+                    f.extend([Form::unit(r3, a), Form::unit(r3, b)]);
+                    f
+                };
+                let mut small = sp[..q].to_vec();
+                small.extend([rk, m]);
+                // W[k, c] = Σ_j Q[j, k]·S_prev[j, c]
+                let mut w = self.comp(
+                    &small,
+                    &[n],
+                    vec![
+                        Arg {
+                            src: qt,
+                            view: view(at(pts(0), q + 2, q), false),
+                        },
+                        Arg {
+                            src: out,
+                            view: view(at(pts(-d), q + 2, q + 1), true),
+                        },
+                    ],
+                    Some(Monoid::sum()),
+                    |x| vec![x[0] * x[1]],
+                )?;
+                // Z[k, c] = Σ_i P[i, k]·λ[i, c]
+                let z = self.comp(
+                    &small,
+                    &[n],
+                    vec![
+                        Arg {
+                            src: p,
+                            view: view(at(pts(0), q + 2, q), false),
+                        },
+                        Arg {
+                            src: lam,
+                            view: view(at(pts(0), q + 2, q + 1), false),
+                        },
+                    ],
+                    Some(Monoid::sum()),
+                    |x| vec![x[0] * x[1]],
+                )?;
+                // the identity the state starts from: S_prev = I at the
+                // first step, so W gains Q[c, k] and ∂Q gains Z[k, j] there
+                let t0 = if sc.reverse {
+                    fixed(&ps)[dim] as f64 - 1.0
+                } else {
+                    0.0
+                };
+                let first = move |t: ExprId, x: ExprId| {
+                    let e = t - ExprId::from_f64(t0);
+                    ExprId::select(ExprId::from_f64(0.5) - e * e, x, ExprId::ZERO)
+                };
+                if unit {
+                    let it = self.iota(&small, dim);
+                    let mut qf: Vec<Form> = (0..q).map(|x| Form::unit(r, x)).collect();
+                    qf.extend([Form::unit(r, q + 1), Form::unit(r, q)]);
+                    w = self.comp(
+                        &small,
+                        &[],
+                        vec![
+                            Arg {
+                                src: w,
+                                view: View::identity(r, r),
+                            },
+                            Arg {
+                                src: qt,
+                                view: view(qf, false),
+                            },
+                            Arg {
+                                src: it,
+                                view: View::identity(r, r),
+                            },
+                        ],
+                        None,
+                        |x| vec![x[0] + first(x[2], x[1])],
+                    )?;
+                }
+                // ∂P[i, k] = Σ_c λ[i, c]·W[k, c]; space [P…, i, k, c]
+                let gp = self.comp(
+                    &sp,
+                    &[m],
+                    vec![
+                        Arg {
+                            src: lam,
+                            view: view(at(pts(0), q, q + 2), false),
+                        },
+                        Arg {
+                            src: w,
+                            view: view(at(pts(0), q + 1, q + 2), false),
+                        },
+                    ],
+                    Some(Monoid::sum()),
+                    |x| vec![x[0] * x[1]],
+                )?;
+                // ∂Q[j, k] = Σ_c S_prev[j, c]·Z[k, c]; space [P…, j, k, c]
+                let mut gq = self.comp(
+                    &sp,
+                    &[m],
+                    vec![
+                        Arg {
+                            src: out,
+                            view: view(at(pts(-d), q, q + 2), true),
+                        },
+                        Arg {
+                            src: z,
+                            view: view(at(pts(0), q + 1, q + 2), false),
+                        },
+                    ],
+                    Some(Monoid::sum()),
+                    |x| vec![x[0] * x[1]],
+                )?;
+                if unit {
+                    let it = self.iota(&sp, dim);
+                    let mut zf: Vec<Form> = (0..q).map(|x| Form::unit(r, x)).collect();
+                    zf.extend([Form::unit(r, q + 1), Form::unit(r, q)]);
+                    gq = self.comp(
+                        &sp,
+                        &[],
+                        vec![
+                            Arg {
+                                src: gq,
+                                view: View::identity(r, r),
+                            },
+                            Arg {
+                                src: z,
+                                view: view(zf, false),
+                            },
+                            Arg {
+                                src: it,
+                                view: View::identity(r, r),
+                            },
+                        ],
+                        None,
+                        |x| vec![x[0] + first(x[2], x[1])],
+                    )?;
+                }
+                let mut gs = vec![Some(gp), Some(gq)];
+                if !unit {
+                    gs.push(Some(lam));
+                }
                 Ok(gs)
             }
             ScanKind::Delta(_) => err("scan backward: a fused delta step has no backward"),
@@ -1587,6 +1851,64 @@ impl TensorGraph {
                 writeln!(s, "    }}").unwrap();
                 writeln!(s, "}}").unwrap();
             }
+            ScanKind::LowRank => {
+                let sp = fixed(self.shape(sc.inputs[0]));
+                let (n, r) = (sp[sp.len() - 2], sp[sp.len() - 1]);
+                let so = fixed(&self.nodes[j].shape);
+                let m = so[so.len() - 1];
+                lines = outer * inner * m;
+                let (tp, tq) = (sc.inputs[0], sc.inputs[1]);
+                writeln!(s, "@compute @workgroup_size(64)").unwrap();
+                writeln!(
+                    s,
+                    "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {{"
+                )
+                .unwrap();
+                writeln!(s, "    let g = gid.x + gid.y * {}u;", 65535 * 64).unwrap();
+                writeln!(s, "    if (g >= params.count) {{ return; }}").unwrap();
+                writeln!(s, "    let col = g % {m}u;").unwrap();
+                writeln!(s, "    let line = g / {m}u;").unwrap();
+                writeln!(s, "    let po = line / {inner}u;").unwrap();
+                writeln!(s, "    let pi = line % {inner}u;").unwrap();
+                writeln!(s, "    var sv: array<f32, {n}>;").unwrap();
+                writeln!(s, "    var w: array<f32, {r}>;").unwrap();
+                writeln!(
+                    s,
+                    "    for (var i: u32 = 0u; i < {n}u; i = i + 1u) {{ sv[i] = 0.0; }}"
+                )
+                .unwrap();
+                if sc.inputs.len() < 3 {
+                    writeln!(s, "    sv[col] = 1.0;").unwrap();
+                }
+                writeln!(s, "    for (var st: u32 = 0u; st < {tn}u; st = st + 1u) {{").unwrap();
+                step(&mut s);
+                writeln!(s, "        for (var k: u32 = 0u; k < {r}u; k = k + 1u) {{").unwrap();
+                writeln!(s, "            var acc: f32 = 0.0;").unwrap();
+                writeln!(s, "            for (var i: u32 = 0u; i < {n}u; i = i + 1u) {{").unwrap();
+                let qv = load(fmt(tq), &bind(tq), &format!("(p * {n}u + i) * {r}u + k"));
+                writeln!(s, "                acc = acc + {qv} * sv[i];").unwrap();
+                writeln!(s, "            }}").unwrap();
+                writeln!(s, "            w[k] = acc;").unwrap();
+                writeln!(s, "        }}").unwrap();
+                writeln!(s, "        for (var i: u32 = 0u; i < {n}u; i = i + 1u) {{").unwrap();
+                match sc.inputs.get(2) {
+                    Some(&tu) => {
+                        let u = load(fmt(tu), &bind(tu), &format!("(p * {n}u + i) * {m}u + col"));
+                        writeln!(s, "            var acc: f32 = sv[i] + {u};").unwrap();
+                    }
+                    None => writeln!(s, "            var acc: f32 = sv[i];").unwrap(),
+                }
+                writeln!(s, "            for (var k: u32 = 0u; k < {r}u; k = k + 1u) {{").unwrap();
+                let pv = load(fmt(tp), &bind(tp), &format!("(p * {n}u + i) * {r}u + k"));
+                writeln!(s, "                acc = acc + {pv} * w[k];").unwrap();
+                writeln!(s, "            }}").unwrap();
+                writeln!(s, "            sv[i] = acc;").unwrap();
+                let st = store(out_f, &format!("(p * {n}u + i) * {m}u + col"), "acc");
+                writeln!(s, "            {st}").unwrap();
+                writeln!(s, "        }}").unwrap();
+                writeln!(s, "    }}").unwrap();
+                writeln!(s, "}}").unwrap();
+            }
             ScanKind::Affine { ring, bands, .. } => {
                 let su = fixed(self.shape(sc.inputs[1]));
                 let (n, m) = (su[su.len() - 2], su[su.len() - 1]);
@@ -1716,13 +2038,16 @@ impl TensorGraph {
         for k in &mut program.kernels {
             let j = k.node.n();
             let Some(sc) = self.scan_at(k.node) else { continue };
-            let ScanKind::Affine { ring: Semiring::Real, bands: None, .. } = &sc.kind else {
+            let low = matches!(sc.kind, ScanKind::LowRank);
+            if !low
+                && !matches!(sc.kind, ScanKind::Affine { ring: Semiring::Real, bands: None, .. })
+            {
                 continue;
-            };
+            }
             let f32s = std::iter::once(self.nodes[j].precision.storage)
                 .chain(sc.inputs.iter().map(|t| self.nodes[self.storage(*t).n()].precision.storage))
                 .all(|f| f == Format::F32);
-            let su = fixed(self.shape(sc.inputs[1]));
+            let su = fixed(&self.nodes[j].shape);
             let (n, m) = (su[su.len() - 2], su[su.len() - 1]);
             if !f32s || !k.writes.is_empty() || n * m > 1024 || n * m < 32 {
                 continue;
@@ -1736,9 +2061,76 @@ impl TensorGraph {
                 let st = self.storage(t);
                 format!("b{}", k.reads.iter().position(|&r| r == st).unwrap())
             };
-            let (a, u) = (bind(sc.inputs[0]), bind(sc.inputs[1]));
             let nm = n * m;
             let mut s = String::new();
+            if low {
+                // two phases a step: w = Qᵀ·S on the first r·m threads,
+                // then S += P·w (+ U) on all of them
+                let sp = fixed(self.shape(sc.inputs[0]));
+                let r = sp[sp.len() - 1];
+                if r > n {
+                    continue;
+                }
+                let (pb, qb) = (bind(sc.inputs[0]), bind(sc.inputs[1]));
+                let ub = sc.inputs.get(2).map(|&t| bind(t));
+                writeln!(s, "// Auto-generated by tang-compile: low-rank scan, one block per line")
+                    .unwrap();
+                let params: Vec<String> = (0..k.reads.len())
+                    .map(|i| format!("const float* __restrict__ b{i}"))
+                    .collect();
+                writeln!(
+                    s,
+                    "extern \"C\" __global__ void __launch_bounds__({nm}) main0({}, float* __restrict__ out, unsigned count) {{",
+                    params.join(", ")
+                )
+                .unwrap();
+                writeln!(s, "    (void)count;").unwrap();
+                writeln!(s, "    const unsigned line = blockIdx.x;").unwrap();
+                writeln!(s, "    if (line >= {lines}u) return;").unwrap();
+                writeln!(s, "    const unsigned po = line / {inner}u, pi = line % {inner}u;").unwrap();
+                writeln!(s, "    const unsigned e = threadIdx.x, i = e / {m}u, col = e % {m}u;").unwrap();
+                writeln!(s, "    __shared__ float sv[{nm}];").unwrap();
+                writeln!(s, "    __shared__ float w[{}];", r * m).unwrap();
+                match ub {
+                    Some(_) => writeln!(s, "    sv[e] = 0.0f;").unwrap(),
+                    None => writeln!(s, "    sv[e] = i == col ? 1.0f : 0.0f;").unwrap(),
+                }
+                writeln!(s, "    __syncthreads();").unwrap();
+                writeln!(s, "    for (unsigned st = 0u; st < {tn}u; st++) {{").unwrap();
+                if sc.reverse {
+                    writeln!(s, "        const unsigned t = {}u - st;", tn - 1).unwrap();
+                } else {
+                    writeln!(s, "        const unsigned t = st;").unwrap();
+                }
+                writeln!(s, "        const unsigned p = (po * {tn}u + t) * {inner}u + pi;").unwrap();
+                writeln!(s, "        if (e < {}u) {{", r * m).unwrap();
+                writeln!(s, "            const float* qc = {qb} + (unsigned long long)p * {}u + i;", n * r).unwrap();
+                writeln!(s, "            float acc = 0.0f;").unwrap();
+                writeln!(s, "            for (unsigned jj = 0u; jj < {n}u; jj++) {{").unwrap();
+                writeln!(s, "                acc = acc + qc[jj * {r}u] * sv[jj * {m}u + col];").unwrap();
+                writeln!(s, "            }}").unwrap();
+                writeln!(s, "            w[e] = acc;").unwrap();
+                writeln!(s, "        }}").unwrap();
+                writeln!(s, "        __syncthreads();").unwrap();
+                writeln!(s, "        const float* pr = {pb} + (unsigned long long)(p * {n}u + i) * {r}u;").unwrap();
+                match &ub {
+                    Some(u) => writeln!(s, "        float acc = sv[e] + {u}[(p * {n}u + i) * {m}u + col];").unwrap(),
+                    None => writeln!(s, "        float acc = sv[e];").unwrap(),
+                }
+                writeln!(s, "        for (unsigned kk = 0u; kk < {r}u; kk++) {{").unwrap();
+                writeln!(s, "            acc = acc + pr[kk] * w[kk * {m}u + col];").unwrap();
+                writeln!(s, "        }}").unwrap();
+                writeln!(s, "        sv[e] = acc;").unwrap();
+                writeln!(s, "        out[(p * {n}u + i) * {m}u + col] = acc;").unwrap();
+                writeln!(s, "        __syncthreads();").unwrap();
+                writeln!(s, "    }}").unwrap();
+                writeln!(s, "}}").unwrap();
+                k.source = s;
+                k.workgroup_size = nm as u32;
+                k.count = (lines * nm) as u32;
+                continue;
+            }
+            let (a, u) = (bind(sc.inputs[0]), bind(sc.inputs[1]));
             writeln!(s, "// Auto-generated by tang-compile: affine scan, one block per line").unwrap();
             let params: Vec<String> =
                 (0..k.reads.len()).map(|i| format!("const float* __restrict__ b{i}")).collect();
@@ -1859,6 +2251,74 @@ mod tests {
                     (fd - an).abs() <= tol * (1.0 + fd.abs()),
                     "input {k}[{i}]: fd {fd} vs backward {an}"
                 );
+            }
+        }
+    }
+
+    /// The low-rank scan equals the dense affine scan of `A = I + P·Qᵀ`
+    /// (with `U`, and from the identity without), and its backward
+    /// matches finite differences, both directions.
+    #[test]
+    fn low_rank_scan_is_the_dense_scan() {
+        let (b, tn, n, r, m) = (2, 5, 4, 2, 3);
+        let pv = ramp(b * tn * n * r, 0.013, -0.4);
+        let qv = ramp(b * tn * n * r, 0.017, 0.3);
+        let uv = ramp(b * tn * n * m, 0.011, -0.2);
+        for rev in [false, true] {
+            for unit in [false, true] {
+                let mut g = TensorGraph::new();
+                let p = g.input(&[b, tn, n, r]);
+                let q = g.input(&[b, tn, n, r]);
+                let u = (!unit).then(|| g.input(&[b, tn, n, m]));
+                let y = g.low_rank_scan(p, q, u, 1, rev).unwrap();
+                // the dense reference: A[i, j] = δ + Σ_k P[i, k]·Q[j, k]
+                let (ri, ci) = (g.iota(&[n, n], 0), g.iota(&[n, n], 1));
+                let f = |d: &[usize]| view(d.iter().map(|&x| Form::unit(5, x)).collect(), false);
+                let a = g
+                    .comp(
+                        &[b, tn, n, n],
+                        &[r],
+                        vec![
+                            Arg { src: p, view: f(&[0, 1, 2, 4]) },
+                            Arg { src: q, view: f(&[0, 1, 3, 4]) },
+                            Arg { src: ri, view: f(&[2, 3]) },
+                            Arg { src: ci, view: f(&[2, 3]) },
+                        ],
+                        Some(Monoid::sum()),
+                        |x| {
+                            let d = x[2] - x[3];
+                            let eye = ExprId::select(
+                                ExprId::from_f64(0.5) - d * d,
+                                ExprId::from_f64(1.0 / r as f64),
+                                ExprId::ZERO,
+                            );
+                            vec![x[0] * x[1] + eye]
+                        },
+                    )
+                    .unwrap();
+                let mut ins = vec![pv.clone(), qv.clone()];
+                let ud = match u {
+                    Some(u) => {
+                        ins.push(uv.clone());
+                        u
+                    }
+                    None => {
+                        // U = A at the first step: S_first = A·I
+                        let it = g.iota(&[b, tn, n, n], 1);
+                        let t0 = if rev { tn as f64 - 1.0 } else { 0.0 };
+                        g.map(&[a, it], |x| {
+                            let e = x[1] - ExprId::from_f64(t0);
+                            ExprId::select(ExprId::from_f64(0.5) - e * e, x[0], ExprId::ZERO)
+                        })
+                        .unwrap()
+                    }
+                };
+                let want = g
+                    .affine_scan(vec![a, ud], 1, false, rev, None, Semiring::Real, None)
+                    .unwrap();
+                let got = g.eval(&ins, &[y, want]);
+                close(&got[0], &got[1], 1e-12);
+                check_grads(&g, y, &ins, 1e-5);
             }
         }
     }
