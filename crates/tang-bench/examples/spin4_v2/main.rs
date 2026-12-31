@@ -475,7 +475,19 @@ fn compile(
             .collect();
     });
     let prog = if std::env::var("LM_MEMPLAN").is_ok_and(|v| v == "1") {
-        let plan = cg.plan_memory(&program, &couts, &[]);
+        let mut plan = cg.plan_memory(&program, &couts, &[]);
+        // an output is swapped with its input after the step (weights,
+        // optimizer state), so it keeps a slot of its own
+        for &o in &couts {
+            let node = program.storage(o);
+            let Some(i) = program.buffers.iter().position(|b| b.node == node) else { continue };
+            let s = plan.slot[i];
+            if plan.slot.iter().filter(|&&x| x == s).count() > 1 {
+                plan.slot[i] = plan.slot_words.len();
+                plan.slot_words.push(program.buffers[i].format.words(program.buffers[i].len).max(1));
+                plan.slot_input.push(None);
+            }
+        }
         let words: usize = plan.slot_words.iter().sum();
         println!("memory plan: {} slots, {:.0} MiB", plan.slot_words.len(), words as f64 * 4.0 / 1048576.0);
         Program::planned(rt, program, &refs, &plan)
