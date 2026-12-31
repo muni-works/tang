@@ -136,6 +136,7 @@ impl Cfg {
             anc_init: env_or("LM_ANC_INIT", 0.3),
             route: env_or("LM_ROUTE", 0),
             window: env_or("LM_WINDOW", 0),
+            banded: env_or("LM_BANDED", 0) == 1,
             fmem: env_or("LM_FMEM", 0) == 1,
             flat: env_or("LM_FLAT", 0) == 1,
             rframe: env_or("LM_RFRAME", 0) == 1,
@@ -442,6 +443,16 @@ fn compile(
         cg.to_cuda_with(&couts, false)
     };
     let kernels = program.kernels.len();
+    // `LM_SRC_DUMP = dir`: every kernel's source (one subdirectory per compiled program)
+    if let Ok(dir) = std::env::var("LM_SRC_DUMP") {
+        static PROGRAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = format!("{dir}/p{}", PROGRAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, k) in program.kernels.iter().enumerate() {
+            let head = format!("// kernel {i}: points {}, count {}, workgroup {}\n", k.points, k.count, k.workgroup_size);
+            std::fs::write(format!("{dir}/k{i:04}.cu"), head + &k.source).unwrap();
+        }
+    }
     // `LM_BUFS=n`: the n largest buffers; `LM_MEMPLAN=1`: buffers with
     // disjoint lifetimes share one allocation
     if let Ok(n) = std::env::var("LM_BUFS") {

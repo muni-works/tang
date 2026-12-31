@@ -99,6 +99,8 @@ pub struct SpinOpts {
     pub rframe: bool,
     /// v3: attention sees only the last `window` positions (0 = all).
     pub window: usize,
+    /// compute the windowed attention over `[t, window]` instead of masking `[t, t]`
+    pub banded: bool,
     /// v3: far memory. Per fiber a fixed-size state in the gauge frame,
     /// `S_t = α_t·(I − β·k̂_t·k̂_tᵀ)·S_{t−1} + β·k̂_t·v_tᵀ` (delta rule; `α_t` the
     /// recency contraction of `decay`, `β = σ(gate_f)`, unit keys), read as
@@ -332,8 +334,12 @@ enum Ix {
     C(i64),
     /// `c − coordinate d` (a guarded read, so the backward inverts it)
     Flip(usize, i64),
+    /// `coordinate i − coordinate k + c`, always in range (the source is padded)
+    Back(usize, usize, i64),
+    /// `coordinate d − c` (guarded: reads before the start give 0)
+    Shift(usize, i64),
 }
-use Ix::{Flip, C, D};
+use Ix::{Back, Flip, Shift, C, D};
 
 fn arg(src: TensorId, rank: usize, ix: &[Ix]) -> Arg {
     let mut guard = false;
@@ -346,6 +352,18 @@ fn arg(src: TensorId, rank: usize, ix: &[Ix]) -> Arg {
                 guard = true;
                 let mut f = Form::constant(rank, c);
                 f.coefs[d] = -1;
+                f
+            }
+            Back(i, k, c) => {
+                let mut f = Form::constant(rank, c);
+                f.coefs[i] = 1;
+                f.coefs[k] = -1;
+                f
+            }
+            Shift(d, c) => {
+                guard = true;
+                let mut f = Form::constant(rank, -c);
+                f.coefs[d] = 1;
                 f
             }
         })
@@ -1005,6 +1023,77 @@ fn spin_block(
                 BARS.with(|b| b.borrow_mut().push(dot));
             }
             let cum4 = cum.map(|c| g.reshape(c, &[b, t, r, gs]).unwrap());
+            if opts.banded && opts.window > 0 && opts.window < t {
+                // the same attention over the last `window` keys only: scores
+                // over (b, h, i, k) with key j = i − k, so the cost is t·window
+                assert!(flat_w.is_none(), "LM_BANDED: not with LM_FLAT");
+                let w = opts.window;
+                let sp = [b, r, t, w];
+                // keys, values, salience and decay with `w − 1` zero positions in front
+                let pad = w as i64 - 1;
+                let tp = t + w - 1;
+                let kr = ein(g, &[b, tp, r, n], &[], &[(k5, &[D(0), Shift(1, pad), D(2), C(0), D(3)])], |a| a[0]);
+                let vp = ein(g, &[b, tp, r, gs, n], &[], &[(v5, &[D(0), Shift(1, pad), D(2), D(3), D(4)])], |a| a[0]);
+                let salp = ein(g, &[b, tp, r], &[], &[(sal, &[D(0), Shift(1, pad), D(2)])], |a| a[0]);
+                let dot = ein(
+                    g,
+                    &sp,
+                    &[n],
+                    &[
+                        (q5, &[D(0), D(2), D(1), C(0), D(4)]),
+                        (kr, &[D(0), Back(2, 3, pad), D(1), D(4)]),
+                    ],
+                    |a| a[0] * a[1],
+                );
+                // -1e30 on keys before the start
+                let (ii, kk) = (g.iota(&[t, w], 0), g.iota(&[t, w], 1));
+                let bmask = g
+                    .map(&[ii, kk], |v| select(v[1] - v[0] - lit(0.5), lit(-1e30), ExprId::ZERO))
+                    .unwrap();
+                let back: &[Ix] = &[D(0), Back(2, 3, pad), D(1)];
+                let mut margs: Vec<(TensorId, &[Ix])> = vec![
+                    (dot, id4),
+                    (beta2, &[D(1), C(0)]),
+                    (salp, back),
+                    (bmask, &[D(2), D(3)]),
+                ];
+                let cump = cum4.map(|c| ein(g, &[b, tp, r], &[], &[(c, &[D(0), Shift(1, pad), D(2), C(0)])], |a| a[0]));
+                if let (Some(c), Some(cp)) = (cum4, cump) {
+                    margs.push((c, &[D(0), D(2), D(1), C(0)]));
+                    margs.push((cp, back));
+                }
+                let dec_on = cum4.is_some();
+                let masked = ein(g, &sp, &[], &margs, |a| {
+                    let sc = a[0] * a[1] + a[2] + a[3];
+                    if dec_on { sc - (a[4] - a[5]) } else { sc }
+                });
+                let m = g.reduce(masked, 3, Monoid::max()).unwrap();
+                let mb = g.broadcast(m, &sp).unwrap();
+                let p = g.map(&[masked, mb], |a| (a[0] - a[1]).exp()).unwrap();
+                let l = g.reduce(p, 3, Monoid::sum()).unwrap();
+                let o = ein(
+                    g,
+                    &p5,
+                    &[w],
+                    &[
+                        (p, &[D(0), D(2), D(1), D(5)]),
+                        (vp, &[D(0), Back(1, 5, pad), D(2), D(3), D(4)]),
+                    ],
+                    |a| a[0] * a[1],
+                );
+                let mu5 = ein(
+                    g,
+                    &p5,
+                    &[],
+                    &[
+                        (o, id5),
+                        (l, &[D(0), D(2), D(1), C(0)]),
+                        (anchor3, &[D(2), D(3), D(4)]),
+                    ],
+                    |a| a[0] / a[1] + a[2],
+                );
+                g.reshape(mu5, &p4).unwrap()
+            } else {
             let mut margs: Vec<(TensorId, &[Ix])> = vec![
                 (dot, id4),
                 (beta2, &[D(1), C(0)]),
@@ -1063,6 +1152,7 @@ fn spin_block(
                 |a| a[0] / a[1] + a[2],
             );
             g.reshape(mu5, &p4).unwrap()
+            }
         } else {
                     let sal = ein(
                 g,
