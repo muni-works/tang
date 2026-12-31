@@ -101,6 +101,8 @@ pub struct SpinOpts {
     pub window: usize,
     /// compute the windowed attention over `[t, window]` instead of masking `[t, t]`
     pub banded: bool,
+    /// Frames from the low-rank scan (rotor factors, no dense matrix).
+    pub low: bool,
     /// v3: far memory. Per fiber a fixed-size state in the gauge frame,
     /// `S_t = α_t·(I − β·k̂_t·k̂_tᵀ)·S_{t−1} + β·k̂_t·v_tᵀ` (delta rule; `α_t` the
     /// recency contraction of `decay`, `β = σ(gate_f)`, unit keys), read as
@@ -509,7 +511,7 @@ fn rotor_coefs(uu: ExprId, vv: ExprId, uv: ExprId) -> (ExprId, ExprId) {
 
 /// Moving frames `F_t = U_t·F_{t−1}` (`[b, t, f, n, n]`) of the plane
 /// rotors of `u`, `v` (`[b, t, f, n]`).
-fn frames_of(g: &mut TensorGraph, u: TensorId, v: TensorId) -> TensorId {
+fn frames_of(g: &mut TensorGraph, u: TensorId, v: TensorId, low: bool) -> TensorId {
     let s: Vec<usize> = g.shape(u).iter().map(|d| d.n()).collect();
     let (b, t, f, n) = (s[0], s[1], s[2], s[3]);
     let id3: &[Ix] = &[D(0), D(1), D(2)];
@@ -518,6 +520,30 @@ fn frames_of(g: &mut TensorGraph, u: TensorId, v: TensorId) -> TensorId {
     let uu = ein(g, &p3, &[n], &[(u, id4), (u, id4)], |a| a[0] * a[1]);
     let vv = ein(g, &p3, &[n], &[(v, id4), (v, id4)], |a| a[0] * a[1]);
     let uv = ein(g, &p3, &[n], &[(u, id4), (v, id4)], |a| a[0] * a[1]);
+    if low {
+        // the rotor is I + P·Qᵀ with Q = [u v] and P = [u v]·M (rank 2):
+        // the scan takes the factors and never builds the n x n matrix
+        let k = g.iota(&[2], 0);
+        let p5 = [b, t, f, n, 2];
+        let q = ein(g, &p5, &[], &[(u, id4), (v, id4), (k, &[D(4)])], |a| {
+            select(lit(0.5) - a[2], a[0], a[1])
+        });
+        let p = ein(
+            g,
+            &p5,
+            &[],
+            &[(u, id4), (v, id4), (uu, id3), (vv, id3), (uv, id3), (k, &[D(4)])],
+            |a| {
+                let (s1, s2) = rotor_coefs(a[2], a[3], a[4]);
+                select(
+                    lit(0.5) - a[5],
+                    (s2 * a[4] + s1) * a[1] - s2 * a[3] * a[0],
+                    (s2 * a[4] - s1) * a[0] - s2 * a[2] * a[1],
+                )
+            },
+        );
+        return g.low_rank_scan(p, q, None, 1, false).unwrap();
+    }
     let eye_n = eye(g, n);
     let row: &[Ix] = &[D(0), D(1), D(2), D(3)];
     let col: &[Ix] = &[D(0), D(1), D(2), D(4)];
@@ -737,9 +763,9 @@ fn spin_block(
             ein(g, &[b, t, rr, n], &[], &[(x5, &[D(0), D(1), D(2), C(0), D(3)])], |a| a[0])
         };
         let (ur, vr) = (pick(g, u), pick(g, v));
-        frames_of(g, ur, vr)
+        frames_of(g, ur, vr, opts.low)
     } else {
-        frames_of(g, u, v)
+        frames_of(g, u, v, opts.low)
     };
     // `F·x` (or `Fᵀ·x`) on the router fibers, `x` itself on the others
     let on_routers = |g: &mut TensorGraph, x: TensorId, transpose: bool| {
@@ -1615,7 +1641,7 @@ fn rope_block(
         let unit = normalize_fibers(g, h4);
         let u = fiber_linear(g, unit, conn_u);
         let vv = fiber_linear(g, unit, conn_v);
-        let frames = frames_of(g, u, vv);
+        let frames = frames_of(g, u, vv, false);
         let to_gauge = |g: &mut TensorGraph, y: TensorId| {
             let y4 = g.reshape(y, &p4).unwrap();
             let bar = ein(

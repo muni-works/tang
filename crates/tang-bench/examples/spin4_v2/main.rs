@@ -137,6 +137,7 @@ impl Cfg {
             route: env_or("LM_ROUTE", 0),
             window: env_or("LM_WINDOW", 0),
             banded: env_or("LM_BANDED", 0) == 1,
+            low: env_or("LM_LOWRANK", 0) == 1,
             fmem: env_or("LM_FMEM", 0) == 1,
             flat: env_or("LM_FLAT", 0) == 1,
             rframe: env_or("LM_RFRAME", 0) == 1,
