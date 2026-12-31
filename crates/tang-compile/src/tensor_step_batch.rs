@@ -143,6 +143,9 @@ pub fn batch_graph(
                     ScanKind::LowRank => {
                         ng.low_rank_scan(ins[0], ins[1], ins.get(2).copied(), dim, reverse)?
                     }
+                    ScanKind::LowRankGrad => {
+                        ng.low_rank_grad(ins[0], ins[1], ins[2], ins[3], dim, reverse)?
+                    }
                     ScanKind::Delta(_) => {
                         return err(format!("batch_graph: scan {i} is a fused delta step"))
                     }

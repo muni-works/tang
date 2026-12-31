@@ -76,6 +76,14 @@ fn low_rank_scans_match_the_interpreter_and_the_transpiled_kernel() {
                     .iter()
                     .filter(|k| k.source.contains("low-rank scan, one block per line"))
                     .count();
+                // from the identity the backward is one fused kernel
+                let fused = p
+                    .program
+                    .kernels
+                    .iter()
+                    .filter(|k| k.source.contains("low-rank scan backward, one block per line"))
+                    .count();
+                assert_eq!(fused > 0, unit && block && !plain, "n {n} unit {unit} rev {rev}: {fused} fused backward kernels");
                 p.run(&rt);
                 (outs.iter().map(|t| p.read(&rt, *t)).collect::<Vec<_>>(), blocks)
             };

@@ -361,7 +361,7 @@ fn scan_rule(
 ) -> Place {
     let lead = match &sc.kind {
         ScanKind::Monoid(m) => out.len() - usize::from(m.width > 1),
-        ScanKind::Affine { .. } | ScanKind::LowRank => out.len() - 2,
+        ScanKind::Affine { .. } | ScanKind::LowRank | ScanKind::LowRankGrad => out.len() - 2,
         // a fused delta step (CUDA decode only) is not split
         ScanKind::Delta(_) => 0,
     };
