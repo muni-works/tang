@@ -3220,6 +3220,7 @@ impl TensorGraph {
         let live = self.live(outputs);
         let n = self.nodes.len();
         let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
+        let big_read_keeps = std::env::var("TANG_RELAYOUT_BIG").ok().as_deref() != Some("1");
         // (consumer, arg index) pairs per producer; a reshape or scan reader
         // pins the layout
         let mut readers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
@@ -3263,6 +3264,21 @@ impl TensorGraph {
         {
             let Some(pc) = self.comp_at(p) else { continue };
             let kp = pc.points().len();
+            // a reduction streaming an input much larger than its output
+            // (a matvec against a [.., n, n] tensor) keeps its own order:
+            // its cost is that read, and a permuted output scatters it
+            if big_read_keeps
+                && !pc.red.is_empty()
+                && pc.args.iter().any(|a| {
+                    let (src, out) = (&self.nodes[a.src.n()].shape, &self.nodes[p].shape);
+                    src.iter().all(|d| d.fixed().is_some())
+                        && out.iter().all(|d| d.fixed().is_some())
+                        && numel(src) >= 8 * numel(out)
+                        && numel(src) >= 1 << 22
+                })
+            {
+                continue;
+            }
             // every reader must read by a pick (so its forms can follow a
             // permutation); the layout follows the reader that reduces
             // over the most of the producer's dims
