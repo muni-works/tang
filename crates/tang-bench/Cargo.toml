@@ -303,6 +303,11 @@ path = "examples/text_lm/main.rs"
 required-features = ["cuda"]
 
 [[example]]
+name = "spin4_v2"
+path = "examples/spin4_v2/main.rs"
+required-features = ["cuda"]
+
+[[example]]
 name = "lm_tput"
 path = "examples/lm/main.rs"
 required-features = ["cuda"]
