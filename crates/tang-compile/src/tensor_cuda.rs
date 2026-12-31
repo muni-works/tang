@@ -941,7 +941,15 @@ impl TensorGraph {
         params.push(format!("{out_ty}* __restrict__ out"));
         params.push("unsigned count".into());
         // a power-of-two workgroup sized to the reduce space
-        let threads: usize = r_total.next_power_of_two().clamp(32, 256);
+        // many points, each a long sum: one warp per point (`TANG_RED_WARP=0`
+        // keeps one thread per point). A 324-term sum at 32768 points took
+        // 1.2 ms on single threads.
+        // (not for matmul-shaped kernels: 590k points of 768 terms as blocks
+        // of one warp ran 100x slower than their tiles)
+        let warp = (1 << 14..=1 << 16).contains(&points)
+            && (64..=512).contains(&r_total)
+            && std::env::var("TANG_RED_WARP").ok().as_deref() != Some("0");
+        let threads: usize = if warp { 32 } else { r_total.next_power_of_two().clamp(32, 256) };
         // one workgroup per point: only for the point counts a reduction
         // has (a matmul-shaped tile that failed the mma tests can have
         // millions of points and a huge reduce space; it keeps its WGSL
@@ -951,7 +959,7 @@ impl TensorGraph {
         // workgroup per point there is pure block-launch overhead (the
         // optimizer's [512,1280] / 512 reductions were 10x slower).
         let scheduled_split = self.nodes[root].split > 0;
-        if (!scheduled_split && points >= (1 << 14))
+        if (!scheduled_split && !warp && points >= (1 << 14))
             || points > (1 << 20)
             || points.checked_mul(threads).is_none_or(|c| c > u32::MAX as usize)
             || points.checked_mul(r_total).is_none_or(|c| c > (1 << 29))
@@ -3077,6 +3085,7 @@ impl TensorGraph {
         if variant.is_none() {
             let mut program = self.to_cuda_variant_scheduled(outputs, None);
             self.index_add_patch(&mut program);
+            self.block_scan_patch(&mut program);
             return self.fuse_cuda_maps(program).canonical();
         }
         let mut nested = self.clone();
@@ -3108,6 +3117,7 @@ impl TensorGraph {
                 }
                 if patched == active.len() {
                     fused.index_add_patch(&mut program);
+                    fused.block_scan_patch(&mut program);
                     return fused.fuse_cuda_maps(program).canonical();
                 }
                 // Re-schedule with only the plans that succeeded so no
@@ -3121,6 +3131,7 @@ impl TensorGraph {
         }
         let mut program = nested.to_cuda_variant_scheduled(outputs, variant);
         nested.index_add_patch(&mut program);
+        nested.block_scan_patch(&mut program);
         nested.fuse_cuda_maps(program).canonical()
     }
 

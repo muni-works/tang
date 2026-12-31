@@ -167,9 +167,9 @@ pub struct WgslProgram {
 
 /// Identifier prefixes the emitters follow with a graph node number:
 /// buffers `b{j}` and per-node functions `read_{j}`, `body_{j}`,
-/// `point_{j}`, `combine_{j}`, and the CUDA transpiler's buffer
-/// parameters `p_b{j}`.
-const NODE_PREFIXES: [&str; 6] = ["b", "read_", "body_", "point_", "combine_", "p_b"];
+/// `point_{j}`, `combine_{j}`, a hoisted body's `pre_{j}` and `bodyh_{j}`,
+/// and the CUDA transpiler's buffer parameters `p_b{j}`.
+const NODE_PREFIXES: [&str; 8] = ["b", "read_", "body_", "point_", "combine_", "pre_", "bodyh_", "p_b"];
 
 /// `src` with the node numbers in node-named identifiers (see
 /// `NODE_PREFIXES`) renumbered `0, 1, …` in order of first appearance.
@@ -782,6 +782,9 @@ impl TensorGraph {
                     if let Some(m) = &c.monoid {
                         emit_combine(s, j, m, node.precision.accum);
                     }
+                    if let Some(h) = hoist_plan(c) {
+                        emit_hoisted_fns(s, j, c, &h);
+                    }
                     self.emit_point(s, j, c);
                 }
 
@@ -851,6 +854,17 @@ impl TensorGraph {
             return;
         };
         emit_scalar_acc(s, "    ", m);
+        // the part of the body that no reduce coord reaches, once per point
+        let hoist = hoist_plan(c);
+        if let Some(h) = &hoist {
+            let inv = h
+                .vars
+                .iter()
+                .map(|&u| arg_read(self, c, &c.args[u as usize]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(s, "    let hst = pre_{j}({inv});").unwrap();
+        }
         // a segmented sum: the run of the sorted key equal to the point
         // coord, found by two binary searches (the body still gates)
         let seg = self.segment_read(j, c);
@@ -892,13 +906,11 @@ impl TensorGraph {
             }
             indent.push_str("    ");
         }
-        emit_step(
-            s,
-            &indent,
-            &format!("body_{j}({reads})"),
-            m,
-            self.nodes[j].precision.accum,
-        );
+        let call = match &hoist {
+            Some(_) => format!("bodyh_{j}({reads}, hst)"),
+            None => format!("body_{j}({reads})"),
+        };
+        emit_step(s, &indent, &call, m, self.nodes[j].precision.accum);
         for _ in &c.red {
             indent.truncate(indent.len() - 4);
             writeln!(s, "{indent}}}").unwrap();
@@ -1167,6 +1179,117 @@ pub(super) fn lit(v: f64) -> String {
 }
 
 /// `fn name(v0: f32, …) -> array<f32, W>` evaluating `outs` of `g`.
+/// The reduce-invariant part of a reduction's body: `vars` are the args no
+/// reduce coord reaches, `inv` the body nodes built from them alone, and
+/// `frontier` those of them the rest of the body (or an output) uses.
+struct Hoist {
+    vars: Vec<u16>,
+    inv: Vec<bool>,
+    frontier: Vec<usize>,
+}
+
+/// What `point_j` can compute once per point instead of once per term
+/// (`TANG_NO_HOIST=1`: nothing). Taken when the invariant part holds a
+/// division, root or transcendental, or eight operations: the rotor
+/// backward recomputed four sines and an arctangent for each of its 324
+/// terms (2.1 ms a kernel on a 3090, 1.2 ms hoisted). Only for 64 terms
+/// or more.
+fn hoist_plan(c: &Comp) -> Option<Hoist> {
+    if c.red.is_empty() || c.monoid.is_none() || std::env::var("TANG_NO_HOIST").ok().as_deref() == Some("1") {
+        return None;
+    }
+    // few terms: the frontier array costs more than the repeats (an
+    // 18-term sum went from 0.21 to 0.85 ms hoisted)
+    if c.red.iter().any(|d| d.fixed().is_none()) || fixed(&c.red).iter().product::<usize>() < 64 {
+        return None;
+    }
+    let k = c.points().len();
+    let fixed_arg = |a: &Arg| {
+        !a.view.guard && a.view.gather.is_none() && a.view.forms.iter().all(|f| f.coefs[k..].iter().all(|&x| x == 0))
+    };
+    let g = &c.body;
+    let nodes = g.nodes_slice();
+    let mut live: Vec<usize> = g.live_set(&c.body_outs).into_iter().collect();
+    live.sort_unstable();
+    let mut inv = vec![false; nodes.len()];
+    let mut vars: Vec<u16> = Vec::new();
+    let (mut ops, mut heavy) = (0usize, false);
+    let kids = |n: &Node| -> Vec<usize> {
+        match n {
+            Node::Var(_) | Node::Lit(_) => vec![],
+            Node::Add(a, b) | Node::Mul(a, b) | Node::Atan2(a, b) => vec![a.index() as usize, b.index() as usize],
+            Node::Neg(a) | Node::Recip(a) | Node::Sqrt(a) | Node::Sin(a) | Node::Floor(a) | Node::Exp2(a) | Node::Log2(a) => {
+                vec![a.index() as usize]
+            }
+            Node::Select(a, b, d) => vec![a.index() as usize, b.index() as usize, d.index() as usize],
+        }
+    };
+    for &i in &live {
+        inv[i] = match &nodes[i] {
+            Node::Var(v) => {
+                let ok = fixed_arg(&c.args[*v as usize]);
+                if ok && !vars.contains(v) {
+                    vars.push(*v);
+                }
+                ok
+            }
+            Node::Lit(_) => true,
+            n => {
+                let ok = kids(n).iter().all(|&x| inv[x]);
+                if ok {
+                    ops += 1;
+                    heavy |= matches!(n, Node::Recip(_) | Node::Sqrt(_) | Node::Sin(_) | Node::Atan2(..) | Node::Exp2(_) | Node::Log2(_));
+                }
+                ok
+            }
+        };
+    }
+    if !(heavy || ops >= 8) {
+        return None;
+    }
+    let op = |i: usize| !matches!(nodes[i], Node::Var(_) | Node::Lit(_));
+    let mut frontier: Vec<usize> = Vec::new();
+    for &i in &live {
+        if !inv[i] {
+            for x in kids(&nodes[i]) {
+                if inv[x] && op(x) && !frontier.contains(&x) {
+                    frontier.push(x);
+                }
+            }
+        }
+    }
+    for o in &c.body_outs {
+        let x = o.index() as usize;
+        if inv[x] && op(x) && !frontier.contains(&x) {
+            frontier.push(x);
+        }
+    }
+    frontier.sort_unstable();
+    vars.sort_unstable();
+    (!frontier.is_empty() && frontier.len() <= 64).then_some(Hoist { vars, inv, frontier })
+}
+
+/// `pre_j(invariant vars) -> array<f32, K>` (the frontier) and
+/// `bodyh_j(vars…, h) -> array<f32, W>`: `body_j` with the frontier read
+/// from `h`. Same nodes, each computed where it is first needed.
+fn emit_hoisted_fns(s: &mut String, j: usize, c: &Comp, h: &Hoist) {
+    let g = &c.body;
+    let nodes = g.nodes_slice();
+    let kf = h.frontier.len();
+    let params = h.vars.iter().map(|u| format!("v{u}: f32")).collect::<Vec<_>>().join(", ");
+    writeln!(s, "fn pre_{j}({params}) -> array<f32, {kf}> {{").unwrap();
+    let outs: Vec<ExprId> = h.frontier.iter().map(|&i| ExprId::from_index(i as u32)).collect();
+    emit_scalar_body(s, g, &outs, Format::F32);
+    writeln!(s, "}}\n").unwrap();
+    let params = (0..c.args.len()).map(|i| format!("v{i}: f32")).collect::<Vec<_>>().join(", ");
+    writeln!(s, "fn bodyh_{j}({params}, h: array<f32, {kf}>) -> array<f32, {}> {{", c.body_outs.len()).unwrap();
+    for (slot, i) in h.frontier.iter().enumerate() {
+        writeln!(s, "    let e{i} = h[{slot}];").unwrap();
+    }
+    emit_scalar_nodes(s, g, &c.body_outs, Format::F32, &|i| h.inv[i] && !matches!(nodes[i], Node::Lit(_)));
+    writeln!(s, "}}\n").unwrap();
+}
+
 fn emit_scalar_fn(s: &mut String, name: &str, g: &ExprGraph, outs: &[ExprId], n_vars: usize) {
     let params = (0..n_vars)
         .map(|i| format!("v{i}: f32"))
@@ -1193,6 +1316,11 @@ pub(super) fn emit_combine(s: &mut String, j: usize, m: &Monoid, accum: Format) 
 }
 
 fn emit_scalar_body(s: &mut String, g: &ExprGraph, outs: &[ExprId], round: Format) {
+    emit_scalar_nodes(s, g, outs, round, &|_| false)
+}
+
+/// [`emit_scalar_body`] without the nodes `skip` names (already in scope).
+fn emit_scalar_nodes(s: &mut String, g: &ExprGraph, outs: &[ExprId], round: Format, skip: &dyn Fn(usize) -> bool) {
     let mut live: Vec<usize> = g.live_set(outs).into_iter().collect();
     live.sort_unstable();
     let nodes = g.nodes_slice();
@@ -1201,6 +1329,9 @@ fn emit_scalar_body(s: &mut String, g: &ExprGraph, outs: &[ExprId], round: Forma
         _ => format!("e{}", id.index()),
     };
     for i in live {
+        if skip(i) {
+            continue;
+        }
         let rhs = match &nodes[i] {
             Node::Var(_) => continue,
             Node::Lit(b) => lit(f64::from_bits(*b)),

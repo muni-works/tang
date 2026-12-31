@@ -550,6 +550,17 @@ impl Ctx<'_> {
                 // flat index into the storage node's buffer; affine
                 let storage = self.g.storage(TensorId(j as u32)).n();
                 let addr = flat(coords, &fixed(&node.shape));
+                if let Op::Iota(d) = &self.g.nodes[storage].op {
+                    // an index tensor has no buffer: its value is coordinate
+                    // `d` of the flat address
+                    let shape = fixed(&self.g.nodes[storage].shape);
+                    let stride: usize = shape[d + 1..].iter().product();
+                    return Val::Expr(format!(
+                        "f32((u32({}) / {stride}u) % {}u)",
+                        addr.wgsl(),
+                        shape[*d]
+                    ));
+                }
                 Val::Expr(self.buffer_read(storage, addr))
             }
             Op::Comp(c) if self.reads.contains(&j) => {

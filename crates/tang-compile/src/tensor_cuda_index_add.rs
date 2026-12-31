@@ -12,7 +12,8 @@
 //! `select(D, 0, select(−D, 0, 1))`, `D` linear in the reads with
 //! coefficient ±1 on one var `p` that is an iota of the out coord `v`, and
 //! nothing else in `D` or `X` depending on `v`. Every read is a buffer (or
-//! an iota) in f32.
+//! an iota) in f32. Not taken when the index is a constant and `v` is short
+//! (the backward of a fixed pick along a small dim): the dense sum is faster.
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -219,6 +220,13 @@ impl TensorGraph {
             let mut rest = d.clone();
             rest.vars.remove(&p);
             let key = Linear::default().add(&rest, -1.0 / cp);
+            // a constant index: every term of a reduced group lands on the
+            // same address, so the atomics serialize (9.7 ms for 2M terms
+            // into 256 slots on a 3090, against 0.3 ms for the staged sum).
+            // The dense form costs |v| times the work; cheap for a short v.
+            if key.vars.is_empty() && pts[v] <= 16 {
+                return None;
+            }
             return Some(IndexAdd {
                 root,
                 v,
