@@ -528,19 +528,26 @@ fn frames_of(g: &mut TensorGraph, u: TensorId, v: TensorId, low: bool) -> Tensor
         let q = ein(g, &p5, &[], &[(u, id4), (v, id4), (k, &[D(4)])], |a| {
             select(lit(0.5) - a[2], a[0], a[1])
         });
+        // the four coefficients once per fiber (not once per component):
+        // P[i, 0] = m00·u_i + m10·v_i, P[i, 1] = m01·u_i + m11·v_i
+        let coef = |g: &mut TensorGraph, which: usize| {
+            ein(g, &p3, &[], &[(uu, id3), (vv, id3), (uv, id3)], move |a| {
+                let (s1, s2) = rotor_coefs(a[0], a[1], a[2]);
+                match which {
+                    0 => ExprId::ZERO - s2 * a[1],
+                    1 => s2 * a[2] + s1,
+                    2 => s2 * a[2] - s1,
+                    _ => ExprId::ZERO - s2 * a[0],
+                }
+            })
+        };
+        let (m00, m10, m01, m11) = (coef(g, 0), coef(g, 1), coef(g, 2), coef(g, 3));
         let p = ein(
             g,
             &p5,
             &[],
-            &[(u, id4), (v, id4), (uu, id3), (vv, id3), (uv, id3), (k, &[D(4)])],
-            |a| {
-                let (s1, s2) = rotor_coefs(a[2], a[3], a[4]);
-                select(
-                    lit(0.5) - a[5],
-                    (s2 * a[4] + s1) * a[1] - s2 * a[3] * a[0],
-                    (s2 * a[4] - s1) * a[0] - s2 * a[2] * a[1],
-                )
-            },
+            &[(u, id4), (v, id4), (m00, id3), (m10, id3), (m01, id3), (m11, id3), (k, &[D(4)])],
+            |a| select(lit(0.5) - a[6], a[2] * a[0] + a[3] * a[1], a[4] * a[0] + a[5] * a[1]),
         );
         return g.low_rank_scan(p, q, None, 1, false).unwrap();
     }
