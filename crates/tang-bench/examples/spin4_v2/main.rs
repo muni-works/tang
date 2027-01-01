@@ -1080,6 +1080,18 @@ fn train(cfg: &Cfg) {
         (corpus.len() * 90 / 100, corpus.len() * 95 / 100)
     };
     let (train, val, test) = (&corpus[..a], &corpus[a..b], &corpus[b..]);
+    // `LM_EXTRA=path`: more training bytes after the train split, from
+    // byte `LM_EXTRA_SKIP` of that file (enwik9 past its first 100M, which
+    // are enwik8: validation and test stay enwik8's)
+    let extra_train: Option<Vec<u8>> = std::env::var("LM_EXTRA").ok().map(|p| {
+        let more = std::fs::read(p).unwrap();
+        let skip: usize = env_or("LM_EXTRA_SKIP", 0);
+        let mut all = train.to_vec();
+        all.extend_from_slice(&more[skip.min(more.len())..]);
+        println!("train bytes: {} ({} extra)", all.len(), all.len() - train.len());
+        all
+    });
+    let train: &[u8] = extra_train.as_deref().unwrap_or(train);
     let tag = std::env::var("LM_TAG").unwrap_or_default();
     let steps: usize = env_or("LM_STEPS", 3000);
     let batch: usize = env_or("LM_BATCH", 8);
