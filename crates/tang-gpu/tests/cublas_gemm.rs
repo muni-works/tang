@@ -3,7 +3,10 @@
 //! trailing, either operand holding the leading out dims, several point
 //! and reduce dims, an operand read through a reshape) against the f64
 //! interpreter; small products and products with anything else in the
-//! body stay kernels. Skipped without CUDA.
+//! body stay kernels. Out dims read by both operands are a batch of
+//! products, one `sgemmBatched` call (batch dims between the matrix dims,
+//! a fixed index of a dim, one buffer as both operands); a batch of narrow
+//! products stays a kernel. Skipped without CUDA.
 
 use tang_compile::tensor::{Arg, Form, Monoid, TensorGraph, TensorId, View};
 use tang_gpu::program::{BackendKind, Program, Runtime};
@@ -104,5 +107,60 @@ fn plain_products_are_sgemm_calls() {
     for (t, w) in [scaled, small].iter().zip(&want_o) {
         let st = tang_verify::stat(&p.read(&rt, *t), &f32s(w), 1e-3);
         assert!(st.rel_l2 < 1e-5, "rel_l2 {}", st.rel_l2);
+    }
+    // batches: space [p, q, m, n | k], batch dims (p, q)
+    let (p_, q_, n_, k_) = (8usize, 4usize, 96usize, 96usize);
+    let form = |d: Option<usize>, pick: i64| match d {
+        Some(d) => Form::unit(5, d),
+        None => Form::constant(5, pick),
+    };
+    let view = |src: TensorId, dims: &[Option<usize>], pick: i64| Arg {
+        src,
+        view: View { forms: dims.iter().map(|&d| form(d, pick)).collect(), guard: false, gather: None },
+    };
+    // (m, x shape, x dims, y shape (None: x again), y dims, batched expected)
+    type Batch = (usize, Vec<usize>, Vec<Option<usize>>, Option<Vec<usize>>, Vec<Option<usize>>, bool);
+    let s = Some::<usize>;
+    let batches: Vec<Batch> = vec![
+        (64, vec![p_, q_, 64, k_], vec![s(0), s(1), s(2), s(4)], Some(vec![p_, q_, k_, n_]), vec![s(0), s(1), s(4), s(3)], true),
+        // a batch dim between the matrix dims, and reduce dims leading in x
+        (64, vec![p_, k_, q_, 64], vec![s(0), s(4), s(1), s(2)], Some(vec![p_, k_, q_, n_]), vec![s(0), s(4), s(1), s(3)], true),
+        // one index of a dim of y
+        (64, vec![p_, q_, 64, k_], vec![s(0), s(1), s(2), s(4)], Some(vec![p_, q_, k_, 3, n_]), vec![s(0), s(1), s(4), None, s(3)], true),
+        // one buffer as both operands
+        (96, vec![p_, q_, 96, k_], vec![s(0), s(1), s(2), s(4)], None, vec![s(0), s(1), s(3), s(4)], true),
+        // batch dims trailing: no strided matrix
+        (64, vec![64, k_, p_, q_], vec![s(2), s(4), s(0), s(1)], Some(vec![p_, q_, k_, n_]), vec![s(0), s(1), s(4), s(3)], false),
+        // narrow products
+        (16, vec![p_, q_, 16, 4 * k_], vec![s(0), s(1), s(2), s(4)], Some(vec![p_, q_, 4 * k_, n_]), vec![s(0), s(1), s(4), s(3)], false),
+    ];
+    for (which, (m_, xs, xd, ys, yd, want)) in batches.into_iter().enumerate() {
+        let kk = if xs.contains(&(4 * k_)) { 4 * k_ } else { k_ };
+        let mut g = TensorGraph::new();
+        let xi = g.input(&xs);
+        let yi = ys.as_ref().map(|ys| g.input(ys));
+        let args = vec![view(xi, &xd, 0), view(yi.unwrap_or(xi), &yd, 2)];
+        let o = g
+            .comp(&[p_, q_, m_, n_], &[kk], args, Some(Monoid::sum()), |v| vec![v[0] * v[1]])
+            .unwrap();
+        let mut ins = vec![rand_like(xs.iter().product(), 300 + which as u64)];
+        if let Some(ys) = &ys {
+            ins.push(rand_like(ys.iter().product(), 400 + which as u64));
+        }
+        let want_o = g.eval(&ins, &[o]);
+        let ins32: Vec<Vec<f32>> = ins.iter().map(|v| f32s(v)).collect();
+        let refs: Vec<&[f32]> = ins32.iter().map(|v| &v[..]).collect();
+        let p = Program::compile(&rt, &g, &[o], &refs);
+        let calls =
+            p.program.kernels.iter().filter(|k| k.source.starts_with("// cublas-gemm-batched: ")).count();
+        assert_eq!(calls > 0, want, "batch case {which}: {calls} sgemmBatched calls");
+        // twice: the second run reuses the pointer tables
+        for _ in 0..2 {
+            p.run(&rt);
+            let st = tang_verify::stat(&p.read(&rt, o), &f32s(&want_o[0]), 1e-3);
+            assert_eq!(st.nonfinite_gpu, 0);
+            assert!(st.norm_cpu > 0.0);
+            assert!(st.rel_l2 < 1e-5, "batch case {which}: rel_l2 {}", st.rel_l2);
+        }
     }
 }

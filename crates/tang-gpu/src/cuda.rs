@@ -278,6 +278,102 @@ pub(crate) fn gemm_call(source: &str) -> Option<[usize; 9]> {
     Some(v.try_into().expect("cublas-gemm header: nine numbers"))
 }
 
+/// A kernel whose source is a `// cublas-gemm-batched:` call
+/// (`tang_compile`'s `gemm_batched_call`): `[rows, cols, k, opA, opB,
+/// readA, readB, ldA, ldB, ldO, nb]` and the element offsets `a b o` of
+/// every batch entry.
+pub(crate) fn gemm_batched_call(source: &str) -> Option<([usize; 11], Vec<usize>)> {
+    let mut lines = source.strip_prefix("// cublas-gemm-batched: ")?.lines();
+    let nums = |l: &str| -> Vec<usize> {
+        l.split(' ').filter(|x| !x.is_empty()).map(|x| x.parse().expect("cublas-gemm-batched header")).collect()
+    };
+    let call: [usize; 11] = nums(lines.next()?).try_into().expect("cublas-gemm-batched header: eleven numbers");
+    let offs = nums(lines.next()?.strip_prefix("// offs:").expect("cublas-gemm-batched offsets"));
+    assert_eq!(offs.len(), 3 * call[10], "cublas-gemm-batched offsets");
+    Some((call, offs))
+}
+
+thread_local! {
+    /// Device pointer tables of the batched products, per (call, buffers).
+    #[allow(clippy::type_complexity)]
+    static TABLES: RefCell<HashMap<(usize, usize, u64, u64, u64), [cudarc::driver::CudaSlice<u64>; 3]>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Column-major `O_e(rows×cols) = op(A_e)·op(B_e)` for every batch entry
+/// `e` on `stream`, one `sgemmBatched` call.
+///
+/// # Safety
+/// The pointers are live device buffers of at least the sizes the call implies.
+pub(crate) unsafe fn sgemm_batched(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    call: [usize; 11],
+    offs: &[usize],
+    a: cudarc::driver::sys::CUdeviceptr,
+    b: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    use cudarc::cublas::{result, sys};
+    use cudarc::driver::DevicePtr;
+    let [rows, cols, k, op_a, op_b, _, _, ld_a, ld_b, ld_o, nb] = call;
+    let handle = blas_handle(stream);
+    let op = |t: usize| match t {
+        0 => sys::cublasOperation_t::CUBLAS_OP_N,
+        _ => sys::cublasOperation_t::CUBLAS_OP_T,
+    };
+    let (one, zero) = (1.0f32, 0.0f32);
+    result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
+    let key = (source.as_ptr() as usize, source.len(), a, b, out);
+    TABLES.with(|t| {
+        let mut t = t.borrow_mut();
+        let tables = t.entry(key).or_insert_with(|| {
+            let table = |base: u64, which: usize| {
+                let ptrs: Vec<u64> = (0..nb).map(|e| base + 4 * offs[3 * e + which] as u64).collect();
+                stream.clone_htod(&ptrs).expect("pointer table")
+            };
+            [table(a, 0), table(b, 1), table(out, 2)]
+        });
+        let (pa, _ga) = tables[0].device_ptr(stream);
+        let (pb, _gb) = tables[1].device_ptr(stream);
+        let (po, _go) = tables[2].device_ptr(stream);
+        let status = sys::cublasSgemmBatched(
+            handle,
+            op(op_a),
+            op(op_b),
+            rows as i32,
+            cols as i32,
+            k as i32,
+            &one,
+            pa as *const *const f32,
+            ld_a as i32,
+            pb as *const *const f32,
+            ld_b as i32,
+            &zero,
+            po as *const *mut f32,
+            ld_o as i32,
+            nb as i32,
+        );
+        assert_eq!(status, sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublas sgemmBatched");
+    });
+}
+
+/// The context's cuBLAS handle, made at the first product.
+fn blas_handle(stream: &std::sync::Arc<CudaStream>) -> cudarc::cublas::sys::cublasHandle_t {
+    use cudarc::cublas::{result, sys};
+    let key = std::sync::Arc::as_ptr(stream.context()) as usize;
+    BLAS.with(|b| {
+        *b.borrow_mut().entry(key).or_insert_with(|| {
+            let h = result::create_handle().expect("TANG_CUBLAS=1 needs libcublas");
+            if std::env::var("TANG_CUBLAS_TF32").ok().as_deref() == Some("1") {
+                // SAFETY: a live handle
+                unsafe { sys::cublasSetMathMode(h, sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH) };
+            }
+            h
+        })
+    })
+}
+
 /// Column-major `O(n×m) = op(Y)·op(X)` on `stream` (f32; with
 /// `TANG_CUBLAS_TF32=1` the products run on tensor cores with 10-bit
 /// mantissas).
@@ -293,16 +389,7 @@ pub(crate) unsafe fn sgemm(
 ) {
     use cudarc::cublas::{result, sys};
     let [n, m, k, op_y, op_x, _, _, ld_y, ld_x] = call;
-    let key = std::sync::Arc::as_ptr(stream.context()) as usize;
-    let handle = BLAS.with(|b| {
-        *b.borrow_mut().entry(key).or_insert_with(|| {
-            let h = result::create_handle().expect("TANG_CUBLAS=1 needs libcublas");
-            if std::env::var("TANG_CUBLAS_TF32").ok().as_deref() == Some("1") {
-                sys::cublasSetMathMode(h, sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH);
-            }
-            h
-        })
-    });
+    let handle = blas_handle(stream);
     let op = |t: usize| match t {
         0 => sys::cublasOperation_t::CUBLAS_OP_N,
         _ => sys::cublasOperation_t::CUBLAS_OP_T,

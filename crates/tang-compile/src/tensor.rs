@@ -2596,6 +2596,7 @@ impl TensorGraph {
                 for a in &c.args {
                     consumer_space[a.src.n()] = numel(&c.space());
                     gemm_operand[a.src.n()] |= gemm;
+                    gemm_operand[self.storage(a.src).n()] |= gemm;
                 }
             }
         }
@@ -2822,6 +2823,10 @@ impl TensorGraph {
             })
             .collect();
         for i in reductions {
+            // an sgemm call (TANG_CUBLAS=1) is no tile and stages nothing
+            if self.cublas_product(i) {
+                continue;
+            }
             // schedule by the reduction's shape, even when `i` is its epilogue
             let c = self.comp_at(self.tiled_reduction(i).unwrap()).unwrap();
             // tiles stage affine operand regions: a gathered read gets the
@@ -2994,6 +2999,7 @@ impl TensorGraph {
                 let rc = self.comp_at(r);
                 rc.is_some_and(|c| {
                     self.nodes[r].host.is_none()
+                        && !self.cublas_product(r)
                         && ((c.monoid.is_some()
                             && cheap_body
                             && self.nodes[r].tile.0 > 0
@@ -3972,9 +3978,7 @@ impl TensorGraph {
         }) {
             return false;
         }
-        // one matrix product: every out dim indexes one operand, every
-        // reduce dim both (a dim shared by the operands and the output
-        // would be a batch of products, which stays a kernel)
+        // matrix products: every reduce dim indexes both operands
         let kp = c.points().len();
         let reads = |v: u16, d: usize| c.args[v as usize].view.forms.iter().any(|f| f.coefs[d] == 1);
         let sizes: Option<Vec<usize>> = c.out.iter().chain(&c.red).map(|d| d.fixed()).collect();
@@ -3982,12 +3986,23 @@ impl TensorGraph {
         let one_product = (0..sizes.len()).filter(|&d| sizes[d] > 1).all(|d| {
             let (ra, rb) = (reads(a, d), reads(b, d));
             if d < kp {
-                ra != rb
+                ra || rb
             } else {
                 ra && rb
             }
         });
-        one_product && sizes.iter().product::<usize>() >= 1 << 24
+        // an out dim read by both operands is a batch of products
+        // (`sgemmBatched`); each operand still needs an out dim of its own
+        // (at least 32 wide in a batch: narrow outputs stay kernels)
+        let own = |v: u16, w: u16| -> usize {
+            (0..kp).filter(|&d| reads(v, d) && !reads(w, d)).map(|d| sizes[d]).product()
+        };
+        let batched = (0..kp).any(|d| sizes[d] > 1 && reads(a, d) && reads(b, d));
+        let wide = |v: u16, w: u16| {
+            let n = own(v, w);
+            n > 1 && (!batched || n >= 32)
+        };
+        one_product && wide(a, b) && wide(b, a) && sizes.iter().product::<usize>() >= 1 << 24
     }
 
     /// Sibling reductions — the same points, reduce dims and monoid,

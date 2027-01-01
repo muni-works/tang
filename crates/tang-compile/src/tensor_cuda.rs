@@ -563,10 +563,52 @@ impl TensorGraph {
         let debug = std::env::var_os("TANG_CUBLAS_DEBUG").is_some();
         let mut hits = 0usize;
         for k in &mut program.kernels {
-            let Some(call) = self.gemm_call(k.node.index(), &k.reads, !k.writes.is_empty()) else {
-                continue;
+            let side = !k.writes.is_empty();
+            let header = match self.gemm_call(k.node.index(), &k.reads, side) {
+                Some(call) => format!("// cublas-gemm: {call}"),
+                None => match self.gemm_batched_call(k.node.index(), &k.reads, side) {
+                    Some(call) => format!("// cublas-gemm-batched: {call}"),
+                    None => {
+                        let big = |c: &super::Comp| {
+                            c.monoid.is_some()
+                                && c.out.iter().chain(&c.red).map(|d| d.fixed().unwrap_or(1)).product::<usize>() >= 1 << 24
+                        };
+                        let all = std::env::var("TANG_CUBLAS_DEBUG").ok().as_deref() == Some("2");
+                        if debug
+                            && (self.cublas_product(k.node.index())
+                                || (all && self.comp_at(k.node.index()).is_some_and(|c| big(&c))))
+                        {
+                            let c = self.comp_at(k.node.index()).unwrap();
+                            eprintln!(
+                                "cublas: product stays a kernel: {} out {:?} red {:?} tuple {} inline {} args {:?}",
+                                self.cublas_product(k.node.index()),
+                                c.out,
+                                c.red,
+                                c.tuple,
+                                self.nodes[k.node.index()].inline,
+                                c.args
+                                    .iter()
+                                    .map(|a| (self.shape(a.src).to_vec(), a.view.forms.iter().map(|f| (f.coefs.clone(), f.offset)).collect::<Vec<_>>(), a.view.guard))
+                                    .collect::<Vec<_>>()
+                            );
+                            eprintln!(
+                                "cublas:   reads {} operands {:?}",
+                                k.reads.len(),
+                                c.args
+                                    .iter()
+                                    .map(|a| {
+                                        let st = self.storage(a.src);
+                                        let sn = &self.nodes[st.index()];
+                                        (sn.inline, sn.host.is_some(), sn.precision.storage == super::Format::F32, k.reads.contains(&st))
+                                    })
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                        continue;
+                    }
+                },
             };
-            k.source = format!("// cublas-gemm: {call}\nextern \"C\" __global__ void main0() {{}}\n");
+            k.source = format!("{header}\nextern \"C\" __global__ void main0() {{}}\n");
             k.workgroup_size = 1;
             k.count = 1;
             hits += 1;
@@ -678,6 +720,186 @@ impl TensorGraph {
         let (op_y, ld_y) = if ry { (1, kk) } else { (0, nn) };
         let (op_x, ld_x) = if rx { (0, kk) } else { (1, m) };
         Some(format!("{nn} {m} {kk} {op_y} {op_x} {} {} {ld_y} {ld_x}", read(y), read(x)))
+    }
+
+    /// A batch of products (see [`gemm_patch`](Self::gemm_patch)): out dims
+    /// read by both operands index independent matrix products, each a
+    /// strided matrix inside its buffer (`out[B…, M…, N…] = Σ_K x[B…, M…, K…]·y[B…, K…, N…]`
+    /// in any buffer order where, per buffer, one matrix group is the
+    /// trailing dims and the other is adjacent dims). The runtime calls
+    /// `sgemmBatched` with one pointer per batch entry. The call is
+    /// `rows cols k opA opB readA readB ldA ldB ldO nb`, then a line
+    /// `// offs: a b o …` of element offsets per batch entry: column-major
+    /// `O(rows×cols) = op(A)·op(B)`.
+    fn gemm_batched_call(&self, root: usize, reads: &[TensorId], side_writes: bool) -> Option<String> {
+        use super::{Format, MonoidKind};
+        use tang_expr::Node;
+        let c = self.comp_at(root)?;
+        let node = &self.nodes[root];
+        if side_writes
+            || node.inline
+            || node.host.is_some()
+            || node.precision.storage != Format::F32
+            || c.tuple != 0
+            || c.width() != 1
+            || c.red.is_empty()
+            || c.monoid.as_ref().map(|m| m.kind()) != Some(MonoidKind::Sum)
+        {
+            return None;
+        }
+        let n = c.body.nodes_slice();
+        let Node::Mul(a, b) = n[c.body_outs[0].index() as usize] else { return None };
+        let (Node::Var(a), Node::Var(b)) = (n[a.index() as usize], n[b.index() as usize]) else {
+            return None;
+        };
+        if a == b {
+            return None;
+        }
+        let kp = c.points().len();
+        let sizes: Vec<usize> = c
+            .points()
+            .iter()
+            .chain(&c.red)
+            .map(|d| d.fixed())
+            .collect::<Option<_>>()?;
+        // per buffer: (space dim, element stride) of its dims of size > 1, in
+        // buffer order, and the element offset of its constant picks
+        let strided = |dims: &[Result<usize, usize>], shape: &[usize]| -> (Vec<(usize, usize)>, usize) {
+            let mut out = Vec::new();
+            let mut base = 0;
+            let mut stride = shape.iter().product::<usize>();
+            for (d, &extent) in dims.iter().zip(shape) {
+                stride /= extent.max(1);
+                match d {
+                    Ok(d) => out.push((*d, stride)),
+                    Err(pick) => base += pick * stride,
+                }
+            }
+            (out, base)
+        };
+        let mut bufs: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut bases: Vec<usize> = Vec::new();
+        let mut stores = Vec::new();
+        for arg in [a, b].map(|v| &c.args[v as usize]) {
+            if arg.view.guard || arg.view.gather.is_some() {
+                return None;
+            }
+            let st = self.storage(arg.src);
+            let sn = &self.nodes[st.index()];
+            if sn.inline || sn.host.is_some() || sn.precision.storage != Format::F32 || !reads.contains(&st) {
+                return None;
+            }
+            let shape: Vec<usize> = self.shape(arg.src).iter().map(|d| d.fixed()).collect::<Option<_>>()?;
+            let mut dims = Vec::new();
+            for (f, &extent) in arg.view.forms.iter().zip(&shape) {
+                let used: Vec<usize> = (0..f.coefs.len()).filter(|&d| f.coefs[d] != 0).collect();
+                match used[..] {
+                    // one fixed index of the dim
+                    [] if f.offset >= 0 && (f.offset as usize) < extent => dims.push(Err(f.offset as usize)),
+                    [d] if f.coefs[d] == 1 && f.offset == 0 && sizes[d] == extent => {
+                        dims.push(if extent > 1 { Ok(d) } else { Err(0) });
+                    }
+                    _ => return None,
+                }
+            }
+            let (dims, base) = strided(&dims, &shape);
+            bufs.push(dims);
+            bases.push(base);
+            stores.push(st);
+        }
+        if reads.iter().any(|r| !stores.contains(r)) {
+            return None;
+        }
+        let out_dims: Vec<Result<usize, usize>> =
+            (0..kp).map(|d| if sizes[d] > 1 { Ok(d) } else { Err(0) }).collect();
+        bufs.push(strided(&out_dims, &sizes[..kp]).0);
+        bases.push(0);
+        // groups: 0 = out dims of operand 0 only, 1 = of operand 1 only, 2 = reduce dims, 3 = batch
+        let has = |buf: usize, d: usize| bufs[buf].iter().any(|x| x.0 == d);
+        let mut group = vec![usize::MAX; sizes.len()];
+        for d in (0..sizes.len()).filter(|&d| sizes[d] > 1) {
+            group[d] = match (d < kp, has(0, d), has(1, d)) {
+                (true, true, true) => 3,
+                (true, true, false) => 0,
+                (true, false, true) => 1,
+                (false, true, true) => 2,
+                _ => return None,
+            };
+        }
+        let of = |g: usize| (0..sizes.len()).filter(|&d| group[d] == g).collect::<Vec<usize>>();
+        let batch = of(3);
+        if batch.is_empty() || (0..3).any(|g| of(g).is_empty()) {
+            return None;
+        }
+        // a buffer's matrix: (fast group, its dims in order, slow group, its dims in order, ld)
+        type Mat = (usize, Vec<usize>, usize, Vec<usize>, usize);
+        let matrix = |buf: usize| -> Option<Mat> {
+            let dims = &bufs[buf];
+            let fast = group[dims.last()?.0];
+            if fast == 3 {
+                return None;
+            }
+            let nf = of(fast).len();
+            if dims.len() < nf || dims[dims.len() - nf..].iter().any(|x| group[x.0] != fast) {
+                return None;
+            }
+            let fd: Vec<usize> = dims[dims.len() - nf..].iter().map(|x| x.0).collect();
+            let pos: Vec<usize> =
+                (0..dims.len() - nf).filter(|&i| group[dims[i].0] != 3).collect();
+            let (first, last) = (*pos.first()?, *pos.last()?);
+            if last - first + 1 != pos.len() {
+                return None;
+            }
+            let slow = group[dims[first].0];
+            if pos.iter().any(|&i| group[dims[i].0] != slow) || pos.len() != of(slow).len() {
+                return None;
+            }
+            let sd: Vec<usize> = pos.iter().map(|&i| dims[i].0).collect();
+            Some((fast, fd, slow, sd, dims[last].1))
+        };
+        let (m0, m1, mo) = (matrix(0)?, matrix(1)?, matrix(2)?);
+        // every group in the same dim order wherever it appears
+        let order = |m: &Mat, g: usize| if m.0 == g { m.1.clone() } else { m.3.clone() };
+        if order(&m0, 0) != order(&mo, 0) || order(&m1, 1) != order(&mo, 1) || order(&m0, 2) != order(&m1, 2) {
+            return None;
+        }
+        // O(F×S) = P(F, K)·Q(K, S): P the operand holding the output's fast group
+        let (p, q) = if mo.0 == 0 { (0, 1) } else { (1, 0) };
+        let (mp, mq) = if p == 0 { (&m0, &m1) } else { (&m1, &m0) };
+        let op_a = usize::from(mp.0 == 2);
+        let op_b = usize::from(mq.0 != 2);
+        let prod = |ds: &[usize]| ds.iter().map(|&d| sizes[d]).product::<usize>();
+        let (rows, cols, kk) = (prod(&mo.1), prod(&mo.3), prod(&of(2)));
+        let nb = prod(&batch);
+        // narrow outputs stay kernels: the batched routine is slow on them
+        // (32 products of 18 x 18 over 2048 terms: 0.23 ms against 0.03)
+        if rows.min(cols) < 32 || nb > 4096 || rows * cols * kk * nb < 1 << 24 {
+            return None;
+        }
+        let read = |o: usize| reads.iter().position(|r| *r == stores[o]).unwrap();
+        let mut offs = String::new();
+        for e in 0..nb {
+            // batch entry e: indices of the batch dims, last fastest
+            let mut rest = e;
+            let mut idx = vec![0usize; sizes.len()];
+            for &d in batch.iter().rev() {
+                idx[d] = rest % sizes[d];
+                rest /= sizes[d];
+            }
+            for buf in [p, q, 2] {
+                let off: usize =
+                    bases[buf] + bufs[buf].iter().filter(|x| group[x.0] == 3).map(|x| idx[x.0] * x.1).sum::<usize>();
+                offs.push_str(&format!(" {off}"));
+            }
+        }
+        Some(format!(
+            "{rows} {cols} {kk} {op_a} {op_b} {} {} {} {} {} {nb}\n// offs:{offs}",
+            read(p),
+            read(q),
+            mp.4,
+            mq.4,
+            mo.4
+        ))
     }
 
     /// Native pointwise map lowering plus horizontal fusion: eligible

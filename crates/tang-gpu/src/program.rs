@@ -1438,6 +1438,21 @@ impl Program {
             unsafe { crate::cuda::sgemm(stream, call, y.0, x.0, out.0) };
             return;
         }
+        if let Some((call, offs)) = crate::cuda::gemm_batched_call(&k.source) {
+            use cudarc::driver::DevicePtr;
+            let args = &self.args[i];
+            let at = |s: usize| match &host[s] {
+                Some(h) => (h.dev, None),
+                None => {
+                    let (p, guard) = slots[s].device_ptr(stream);
+                    (p, Some(guard))
+                }
+            };
+            let (a, b, out) = (at(args[call[5]]), at(args[call[6]]), at(args[args.len() - 1]));
+            // SAFETY: the planner sized these buffers for this product
+            unsafe { crate::cuda::sgemm_batched(stream, &k.source, call, &offs, a.0, b.0, out.0) };
+            return;
+        }
         let mut launch = stream.launch_builder(&functions[i]);
         for &s in &self.args[i] {
             match &host[s] {
