@@ -21,7 +21,9 @@
 //! 0 = greedy), `GEN_TOPK` (0 = all), `GEN_SEED` (1), `GEN_OUT=path` (raw
 //! bytes, prompt included), `GEN_GRAPH=0` (no CUDA graph replay),
 //! `GEN_ORTHO=0` (no re-orthonormalisation of the carried frames: one
-//! Newton step `F ← F·(3I − FᵀF)/2` per byte keeps rounding from adding up).
+//! Newton step `F ← F·(3I − FᵀF)/2` per byte keeps rounding from adding up),
+//! `GEN_PROFILE=n` (the n slowest kernels of a step). The rate is printed
+//! for the whole run and for each quarter of it.
 //!
 //! The step program covers the spin stack as the checkpoints use it: one
 //! pass, single-head or routed attention, recency decay, additive
@@ -670,6 +672,8 @@ pub fn run(cfg: &Cfg) {
     let seed: u64 = env_or("GEN_SEED", 1);
     let mut rng = Rng::new(seed);
     let prompt_len = text.len();
+    // seconds since the first sampled byte at the end of each quarter
+    let mut marks: Vec<f64> = Vec::new();
     let (seconds, prompt_seconds) = match mode.as_str() {
         "step" => {
             let mut stepper = Stepper::new(&rt, cfg, &params, window);
@@ -682,20 +686,40 @@ pub fn run(cfg: &Cfg) {
             }
             let prompt_seconds = t0.elapsed().as_secs_f64();
             let t0 = Instant::now();
-            for _ in 0..count {
+            for i in 0..count {
                 let b = sample(&logits, temp, topk, &mut rng);
                 text.push(b);
                 logits = stepper.step(&rt, b);
+                if (i + 1) % (count / 4).max(1) == 0 {
+                    marks.push(t0.elapsed().as_secs_f64());
+                }
             }
-            (t0.elapsed().as_secs_f64(), prompt_seconds)
+            let seconds = t0.elapsed().as_secs_f64();
+            // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
+            let top: usize = env_or("GEN_PROFILE", 0);
+            if top > 0 {
+                let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
+                let mut times: Vec<(f64, usize)> =
+                    stepper.prog.order().iter().map(|&i| (stepper.prog.time_kernel(&rt, i, 4), i)).collect();
+                let total: f64 = times.iter().map(|t| t.0).sum();
+                times.sort_by(|a, b| b.0.total_cmp(&a.0));
+                println!("profile: {} kernels, {total:.3} ms summed", times.len());
+                for (ms, i) in times.iter().take(top) {
+                    println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
+                }
+            }
+            (seconds, prompt_seconds)
         }
         "window" => {
             let reference = Windowed::new(&rt, cfg, &params, ctx);
             drop(params);
             let t0 = Instant::now();
-            for _ in 0..count {
+            for i in 0..count {
                 let logits = reference.next(&rt, &text);
                 text.push(sample(&logits, temp, topk, &mut rng));
+                if (i + 1) % (count / 4).max(1) == 0 {
+                    marks.push(t0.elapsed().as_secs_f64());
+                }
             }
             (t0.elapsed().as_secs_f64(), 0.0)
         }
@@ -710,6 +734,16 @@ pub fn run(cfg: &Cfg) {
         count as f64 / seconds,
         1e3 * seconds / count as f64
     );
+    let per = (count / 4).max(1) as f64;
+    let quarters: Vec<String> = marks
+        .iter()
+        .scan(0.0, |last, &m| {
+            let ms = 1e3 * (m - *last) / per;
+            *last = m;
+            Some(format!("{ms:.2}"))
+        })
+        .collect();
+    println!("ms/byte by quarter: {}", quarters.join(" "));
     if let Ok(path) = std::env::var("GEN_OUT") {
         std::fs::write(&path, &text).unwrap();
         println!("wrote {path}");
