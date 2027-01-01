@@ -28,6 +28,11 @@ use tang_expr::ExprId;
 
 use tang_bench::ir_model::ParamState;
 
+/// `spin4_v2 gen`: sampling from a checkpoint (a child module: it builds
+/// its step graph from this file's helpers).
+#[path = "gen.rs"]
+pub mod generate;
+
 /// `SpinBlock::dt`.
 pub const DT: f64 = 0.35;
 /// `SpinBlock::transport_cap`.

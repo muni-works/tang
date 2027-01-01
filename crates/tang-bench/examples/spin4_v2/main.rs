@@ -1665,6 +1665,9 @@ fn main() {
     if args.iter().any(|a| a == "memcheck") {
         return memcheck();
     }
+    if args.iter().any(|a| a == "gen") {
+        return ir::generate::run(&cfg);
+    }
     if args.iter().any(|a| a == "check") {
         return tasks::check(&cfg);
     }
