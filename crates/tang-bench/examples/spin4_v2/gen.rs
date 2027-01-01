@@ -23,7 +23,11 @@
 //! many samples from the prompt at once, the first one printed). A second
 //! program takes a prompt `GEN_CHUNK` tokens per run (default 1: no such
 //! program). A lane's state can be copied out and into any lane of any
-//! step program of the model (`Lanes::save`, `restore`).
+//! step program of the model (`Lanes::save`, `restore`). `GEN_LANES=1,4,16`
+//! builds a program per lane count and samples with each in turn; all step
+//! programs of a run read one copy of the weights on the device
+//! (`GEN_SHARE=0`: a copy each). At `GEN_TEMP=0` the device picks the
+//! token and no logits are read back.
 //!
 //! - `tokcheck`: the tokenizer against a shard (`GEN_SHARD=<file.u16>`):
 //!   its documents decoded and encoded again must give the same ids.
@@ -209,6 +213,8 @@ struct StepGraph {
     derived: Vec<[TensorId; 4]>,
     /// `[b, vocab]`: after each lane's last token.
     logits: TensorId,
+    /// `[b, 1]`: the id with the largest logit (the highest one of a tie).
+    best: TensorId,
     state: Vec<StateIo>,
     /// Intermediates kept as buffers.
     bars: Vec<TensorId>,
@@ -645,13 +651,88 @@ fn step_graph(cfg: &Cfg, window: usize, b: usize, t: usize, ortho: bool) -> Step
     let logits = linear_nt(&mut g, h, w_head);
     let logits = add_bias(&mut g, logits, b_head);
     let logits = g.reshape(logits, &[b, vocab]).unwrap();
-    StepGraph { graph: g, tokens, ctl, params, derived, logits, state, bars }
+    bars.push(logits);
+    let top = g.reduce(logits, 1, Monoid::max()).unwrap();
+    let id = g.iota(&[vocab], 0);
+    let at_top = ein(
+        &mut g,
+        &[b, vocab],
+        &[],
+        &[(logits, &[D(0), D(1)]), (top, &[D(0), C(0)]), (id, &[D(1)])],
+        |a| select(a[1] - a[0], lit(-1.0), a[2]),
+    );
+    let best = g.reduce(at_top, 1, Monoid::max()).unwrap();
+    StepGraph { graph: g, tokens, ctl, params, derived, logits, best, state, bars }
 }
 
 /// What one stream carries between runs, per state tensor: any step
 /// program of the same model and window takes it, whatever its lanes and chunk.
 #[derive(Clone)]
 struct LaneState(Vec<Vec<f32>>);
+
+/// Where a step program's weights come from.
+#[derive(Clone, Copy)]
+enum Weights<'a> {
+    /// Uploaded: the values in `Cfg::init` order.
+    Host(&'a [Vec<f64>]),
+    /// The device buffers of another step program of the same model.
+    Of(&'a Lanes),
+}
+
+/// `crate::compile` for a step program, with inputs bound to another
+/// program's buffers (their `inputs` entries are empty).
+fn compile_step(
+    rt: &Runtime,
+    g: &TensorGraph,
+    outs: &[TensorId],
+    bars: &[TensorId],
+    inputs: &[Vec<f32>],
+    shared: &[tang_gpu::program::Shared<'_>],
+) -> (Program, Vec<TensorId>) {
+    let t0 = Instant::now();
+    let (cg, couts) = tang_bench::ir_model::compile_with_barriers(g, outs, bars);
+    let refs: Vec<&[f32]> = inputs.iter().map(|v| v.as_slice()).collect();
+    let program = cg.to_cuda_with(&couts, false);
+    crate::KSHAPES.with(|k| {
+        *k.borrow_mut() = program
+            .kernels
+            .iter()
+            .map(|kn| {
+                let dims = |t: TensorId| cg.shape(t).iter().map(|d| d.n()).collect::<Vec<usize>>();
+                (dims(kn.node), kn.reads.iter().map(|&r| dims(r)).collect())
+            })
+            .collect();
+    });
+    // buffers with disjoint lifetimes share an allocation; an output is
+    // swapped with its input after the run, so it keeps a slot of its own
+    let mut plan = cg.plan_memory(&program, &couts, &[]);
+    for &o in &couts {
+        let node = program.storage(o);
+        let Some(i) = program.buffers.iter().position(|b| b.node == node) else { continue };
+        let s = plan.slot[i];
+        if plan.slot.iter().filter(|&&x| x == s).count() > 1 {
+            plan.slot[i] = plan.slot_words.len();
+            plan.slot_words.push(program.buffers[i].format.words(program.buffers[i].len).max(1));
+            plan.slot_input.push(None);
+        }
+    }
+    let kernels = program.kernels.len();
+    let taken: Vec<usize> = shared
+        .iter()
+        .filter_map(|sh| program.buffers.iter().position(|b| b.input == Some(sh.input)))
+        .map(|i| plan.slot[i])
+        .collect();
+    let own: usize = plan.slot_words.iter().enumerate().filter(|(s, _)| !taken.contains(s)).map(|(_, w)| w).sum();
+    let bplan = tang_gpu::program::BufferPlan::from_memory_plan(&plan);
+    let prog = Program::with_shared(rt, program, &refs, &bplan, shared);
+    println!(
+        "step program: {kernels} kernels, {:.0} MiB of its own, {} buffers shared, compiled in {:.1}s",
+        own as f64 * 4.0 / 1048576.0,
+        shared.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    (prog, couts)
+}
 
 /// A compiled step program: `b` lanes (streams), `t` tokens per run.
 struct Lanes {
@@ -662,6 +743,10 @@ struct Lanes {
     tokens: TensorId,
     ctl: TensorId,
     logits: TensorId,
+    best: TensorId,
+    /// The weights and the constants derived from them, in graph order
+    /// (`None`: one the step program does not read, so it has no buffer).
+    weights: Vec<Option<TensorId>>,
     /// `(state in, state out)` buffers, exchanged after every run.
     swaps: Vec<(TensorId, TensorId)>,
     /// Per state tensor: values per lane.
@@ -671,17 +756,24 @@ struct Lanes {
 }
 
 impl Lanes {
-    fn new(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], window: usize, b: usize, t: usize) -> Self {
+    fn new(rt: &Runtime, cfg: &Cfg, weights: Weights<'_>, window: usize, b: usize, t: usize) -> Self {
         let sg = step_graph(cfg, window, b, t, env_or("GEN_ORTHO", 1) == 1);
-        assert_eq!(sg.params.len(), params.len(), "parameter count");
-        let mut set: Vec<(TensorId, Vec<f64>)> = sg.params.iter().copied().zip(params.iter().cloned()).collect();
-        let n = cfg.dim / cfg.fibers;
-        let mut at = 1;
-        for (l, der) in sg.derived.iter().enumerate() {
-            let w = &params[at..at + cfg.layer_weights(l)];
-            let (ninv, beta, cfac, mix) = derive_host(&w[2], &w[3], &w[4], &w[8], n, cfg.dim, cfg.ns);
-            set.extend(der.iter().copied().zip([ninv, beta, cfac, mix]));
-            at += w.len();
+        // weights, then each block's derived constants
+        let mut wids = sg.params.clone();
+        wids.extend(sg.derived.iter().flatten());
+        let mut set: Vec<(TensorId, Vec<f64>)> = Vec::new();
+        if let Weights::Host(params) = weights {
+            assert_eq!(sg.params.len(), params.len(), "parameter count");
+            let n = cfg.dim / cfg.fibers;
+            let mut derived = Vec::new();
+            let mut at = 1;
+            for l in 0..cfg.layers {
+                let w = &params[at..at + cfg.layer_weights(l)];
+                let (ninv, beta, cfac, mix) = derive_host(&w[2], &w[3], &w[4], &w[8], n, cfg.dim, cfg.ns);
+                derived.extend([ninv, beta, cfac, mix]);
+                at += w.len();
+            }
+            set.extend(wids.iter().copied().zip(params.iter().cloned().chain(derived)));
         }
         // every lane starts empty: the rows in front of the carried part are never read
         for s in &sg.state {
@@ -689,15 +781,36 @@ impl Lanes {
             lane.extend(&s.start);
             set.push((s.input, lane.repeat(b)));
         }
-        let inputs = inputs_of(&sg.graph, &set);
+        let mut inputs = crate::to_f32(&inputs_of(&sg.graph, &set));
         drop(set);
-        let mut outs = vec![sg.logits];
+        let shared: Vec<tang_gpu::program::Shared<'_>> = match weights {
+            Weights::Host(_) => Vec::new(),
+            Weights::Of(donor) => {
+                assert_eq!(donor.weights.len(), wids.len(), "weights of another model");
+                wids.iter()
+                    .zip(&donor.weights)
+                    .filter_map(|(mine, theirs)| {
+                        let input = input_index(&sg.graph, *mine);
+                        inputs[input] = Vec::new();
+                        Some(tang_gpu::program::Shared { input, from: &donor.prog, tensor: (*theirs)? })
+                    })
+                    .collect()
+            }
+        };
+        let mut outs = vec![sg.logits, sg.best];
         outs.extend(sg.state.iter().map(|s| s.output));
-        let (prog, couts) = compile(rt, &sg.graph, &outs, &sg.bars, &inputs);
+        let (prog, couts) = compile_step(rt, &sg.graph, &outs, &sg.bars, &inputs, &shared);
         let input = |t: TensorId| prog.input(input_index(&sg.graph, t));
-        let swaps = sg.state.iter().zip(&couts[1..]).map(|(s, o)| (input(s.input), *o)).collect();
+        let swaps = sg.state.iter().zip(&couts[2..]).map(|(s, o)| (input(s.input), *o)).collect();
         let start = LaneState(sg.state.iter().map(|s| s.start.iter().map(|&v| v as f32).collect()).collect());
         let (tokens, ctl) = (input(sg.tokens), input(sg.ctl));
+        let weights = wids
+            .iter()
+            .map(|w| {
+                let k = input_index(&sg.graph, *w);
+                prog.has_input(k).then(|| prog.input(k))
+            })
+            .collect();
         Self {
             prog,
             b,
@@ -706,6 +819,8 @@ impl Lanes {
             tokens,
             ctl,
             logits: couts[0],
+            best: couts[1],
+            weights,
             swaps,
             lane: sg.state.iter().map(|s| s.lane).collect(),
             start,
@@ -749,6 +864,23 @@ impl Lanes {
     /// their state. Logits `[b][vocab]` after each lane's last token (rows
     /// of lanes without work mean nothing).
     fn run(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) -> Vec<f32> {
+        self.launch(rt, work);
+        self.prog.read(rt, self.logits)
+    }
+
+    /// [`run`](Self::run) for greedy streams: the device's pick per lane,
+    /// the id with the largest logit. No logits are read back.
+    fn run_greedy(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) -> Vec<usize> {
+        self.launch(rt, work);
+        self.best(rt)
+    }
+
+    /// The device's pick per lane of the last run.
+    fn best(&self, rt: &Runtime) -> Vec<usize> {
+        self.prog.read(rt, self.best).iter().map(|&v| v as usize).collect()
+    }
+
+    fn launch(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) {
         assert_eq!(work.len(), self.b, "one entry per lane");
         let mut toks = vec![0.0f32; self.b * self.t];
         let mut ctl = vec![0.0f32; self.b];
@@ -766,11 +898,9 @@ impl Lanes {
             self.prog.capture(rt);
         }
         self.prog.run(rt);
-        let logits = self.prog.read(rt, self.logits);
         for &(a, b) in &self.swaps {
             self.prog.swap(a, b);
         }
-        logits
     }
 
     /// [`run`](Self::run) for one lane of a `t = 1` program: its logits.
@@ -1161,14 +1291,14 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
     let bits = |v: f64| v / ctx as f64 / std::f64::consts::LN_2;
     let mut worst_all = 0.0f64;
 
-    let mut decode = Lanes::new(rt, cfg, params, window, lanes, 1);
+    let mut decode = Lanes::new(rt, cfg, Weights::Host(params), window, lanes, 1);
     for j in 0..lanes {
         decode.reset(rt, j);
     }
     let mut fed = vec![0usize; lanes];
     let mut worst = vec![(0.0f64, 0.0f64); lanes];
     let (mut nll_ref, mut nll_step) = (vec![0.0f64; lanes], vec![0.0f64; lanes]);
-    let (mut runs, mut lane_steps) = (0usize, 0usize);
+    let (mut runs, mut lane_steps, mut same_pick) = (0usize, 0usize, 0usize);
     while fed.iter().any(|&n| n < ctx) {
         let others_done = fed[..lanes - 1].iter().all(|&n| n == ctx);
         let active = |j: usize| {
@@ -1185,9 +1315,12 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
             (0..lanes).map(|j| active(j).then(|| &texts[j][fed[j]..fed[j] + 1])).collect();
         let stepping: Vec<usize> = (0..lanes).filter(|&j| work[j].is_some()).collect();
         let logits = decode.run(rt, &work);
+        let picks = decode.best(rt);
         runs += 1;
         for j in stepping {
             let got = &logits[j * vocab..(j + 1) * vocab];
+            let top = (0..vocab).max_by(|&a, &b| got[a].total_cmp(&got[b])).unwrap();
+            same_pick += (picks[j] == top) as usize;
             let (dp, dl) = row_diff(got, row(j, fed[j]));
             worst[j] = (worst[j].0.max(dp), worst[j].1.max(dl));
             let next = texts[j][fed[j] + 1];
@@ -1207,7 +1340,8 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
         );
         worst_all = worst_all.max(worst[j].0);
     }
-    println!("check lanes: {lanes} lanes, {runs} runs, {lane_steps} lane steps");
+    println!("check lanes: {lanes} lanes, {runs} runs, {lane_steps} lane steps; device argmax equal to the host's on {same_pick}");
+    assert_eq!(same_pick, lane_steps, "device argmax");
 
     // save and restore
     let (half, spare) = (ctx / 2, lanes - 1);
@@ -1239,7 +1373,7 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
 
     // prefill
     if chunk > 1 {
-        let mut pre = Lanes::new(rt, cfg, params, window, 1, chunk);
+        let mut pre = Lanes::new(rt, cfg, Weights::Of(&decode), window, 1, chunk);
         let prompt = ctx * 3 / 4;
         let mut worst_pre = 0.0f64;
         // chunk ends against the forward program
@@ -1307,120 +1441,157 @@ pub fn run(cfg: &Cfg) {
     // sampling ends at the end-of-text token
     let stop = tok.filter(|_| env_or("GEN_STOP", 1) == 1).map(|t| t.eot);
     let unit = if tok.is_some() { "token" } else { "byte" };
-    // `GEN_LANES = b`: b streams from the same prompt (seeds `GEN_SEED + lane`)
-    // in one step program; lane 0 is the one printed. `GEN_CHUNK = t`: the
-    // prompt goes in t tokens per run.
-    let lanes: usize = if mode == "step" { env_or("GEN_LANES", 1) } else { 1 };
-    let chunk: usize = env_or("GEN_CHUNK", 1);
-    let mut step = (mode == "step").then(|| Lanes::new(&rt, cfg, &params, window, lanes, 1));
-    let mut pre = (mode == "step" && chunk > 1).then(|| Lanes::new(&rt, cfg, &params, window, 1, chunk));
-    let reference = (mode == "window").then(|| Windowed::new(&rt, cfg, &params, ctx));
-    assert!(step.is_some() || reference.is_some(), "GEN_MODE={mode}: step, window, check, tokcheck or sidecar");
-    drop(params);
+    let vocab = crate::vocab();
     println!(
         "--- prompt ({} {unit}s), then up to {count} sampled (temp {temp}, top-k {topk}, seed {seed}) ---",
         prompt_ids.len()
     );
-    let mut out = std::io::stdout().lock();
     let mut text: Vec<u8> = prompt_ids.iter().flat_map(|&id| decode(tok, id).iter().copied()).collect();
-    out.write_all(&text).unwrap();
-    out.flush().unwrap();
-    let vocab = crate::vocab();
-    let mut rngs: Vec<Rng> = (0..lanes).map(|j| Rng::new(seed + j as u64)).collect();
-    // lane 0's ids (the window program reads them back) and each lane's next logits
-    let mut ids = prompt_ids.clone();
-    let mut logits: Vec<Vec<f32>> = vec![Vec::new(); lanes];
-    let t0 = Instant::now();
-    if let Some(s) = step.as_mut() {
-        let (state, first) = prefill(&rt, pre.as_mut(), s, &prompt_ids);
-        for (j, l) in logits.iter_mut().enumerate() {
-            s.restore(&rt, j, &state);
-            *l = first.clone();
-        }
-    }
-    let prompt_seconds = t0.elapsed().as_secs_f64();
-    let t0 = Instant::now();
-    // seconds since the first sampled position at the end of each quarter
-    let mut marks: Vec<f64> = Vec::new();
-    let mut live = vec![true; lanes];
-    let (mut made, mut total) = (0, 0);
-    while made < count && live.iter().any(|&l| l) {
-        if let Some(r) = reference.as_ref() {
-            logits[0] = r.next(&rt, &ids);
-        }
-        let mut picked: Vec<Option<[usize; 1]>> = vec![None; lanes];
-        for j in 0..lanes {
-            if !live[j] {
-                continue;
-            }
-            let id = sample(&logits[j], temp, topk, &mut rngs[j]);
+    let quarters = |marks: &[f64]| -> String {
+        let per = (count / 4).max(1) as f64;
+        let q: Vec<String> = marks
+            .iter()
+            .scan(0.0, |last, &m| {
+                let ms = 1e3 * (m - *last) / per;
+                *last = m;
+                Some(format!("{ms:.2}"))
+            })
+            .collect();
+        q.join(" ")
+    };
+    // the text as it is produced
+    let show = |piece: &[u8], text: &mut Vec<u8>| {
+        let mut out = std::io::stdout().lock();
+        out.write_all(piece).unwrap();
+        out.flush().unwrap();
+        text.extend_from_slice(piece);
+    };
+    show(&text.clone(), &mut Vec::new());
+    if mode == "window" {
+        let reference = Windowed::new(&rt, cfg, &params, ctx);
+        drop(params);
+        let mut rng = Rng::new(seed);
+        let mut ids = prompt_ids.clone();
+        let mut marks: Vec<f64> = Vec::new();
+        let t0 = Instant::now();
+        let mut made = 0;
+        while made < count {
+            let id = sample(&reference.next(&rt, &ids), temp, topk, &mut rng);
             if Some(id) == stop {
-                live[j] = false;
-                continue;
+                break;
             }
-            picked[j] = Some([id]);
-            total += 1;
-        }
-        if let Some([id]) = picked[0] {
-            // the text as it is produced
             ids.push(id);
-            let piece = decode(tok, id);
-            out.write_all(piece).unwrap();
-            out.flush().unwrap();
-            text.extend_from_slice(piece);
+            made += 1;
+            show(decode(tok, id), &mut text);
+            if made % (count / 4).max(1) == 0 {
+                marks.push(t0.elapsed().as_secs_f64());
+            }
         }
-        made += 1;
-        if let Some(s) = step.as_mut() {
-            let work: Vec<Option<&[usize]>> = picked.iter().map(|p| p.as_ref().map(|a| a.as_slice())).collect();
-            if work.iter().any(|w| w.is_some()) {
-                let all = s.run(&rt, &work);
-                for (j, l) in logits.iter_mut().enumerate() {
-                    *l = all[j * vocab..(j + 1) * vocab].to_vec();
+        let seconds = t0.elapsed().as_secs_f64();
+        println!("\n---");
+        println!(
+            "gen window (ctx {ctx}): {made} {unit}s in {seconds:.2}s: {:.1} {unit}s/s, {:.2} ms/{unit}",
+            made as f64 / seconds,
+            1e3 * seconds / made.max(1) as f64
+        );
+        println!("ms/{unit} by quarter: {}", quarters(&marks));
+    } else {
+        assert!(mode == "step", "GEN_MODE={mode}: step, window, check, tokcheck or sidecar");
+        // `GEN_LANES = b[,b…]`: step programs of b lanes, each sampling b
+        // streams from the prompt (seeds `GEN_SEED + lane`); lane 0 of the
+        // first is the one printed. `GEN_CHUNK = t`: the prompt goes in t
+        // tokens per run. All programs read one copy of the weights on the
+        // device (`GEN_SHARE=0`: each uploads its own).
+        let tiers: Vec<usize> = std::env::var("GEN_LANES")
+            .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|_| vec![1]);
+        let chunk: usize = env_or("GEN_CHUNK", 1);
+        let share = env_or("GEN_SHARE", 1) == 1;
+        let first = Lanes::new(&rt, cfg, Weights::Host(&params), window, tiers[0], 1);
+        let from = if share { Weights::Of(&first) } else { Weights::Host(&params) };
+        let rest: Vec<Lanes> = tiers[1..].iter().map(|&b| Lanes::new(&rt, cfg, from, window, b, 1)).collect();
+        let mut pre = (chunk > 1).then(|| Lanes::new(&rt, cfg, from, window, 1, chunk));
+        let mut programs = vec![first];
+        programs.extend(rest);
+        drop(params);
+        // greedy: the device picks, no logits come back
+        let greedy = temp <= 0.0;
+        for (tier, s) in programs.iter_mut().enumerate() {
+            let lanes = s.b;
+            let t0 = Instant::now();
+            let (state, start) = prefill(&rt, pre.as_mut(), s, &prompt_ids);
+            let mut rngs: Vec<Rng> = (0..lanes).map(|j| Rng::new(seed + j as u64)).collect();
+            let mut next: Vec<usize> = (0..lanes)
+                .map(|j| {
+                    s.restore(&rt, j, &state);
+                    sample(&start, temp, topk, &mut rngs[j])
+                })
+                .collect();
+            let prompt_seconds = t0.elapsed().as_secs_f64();
+            let t0 = Instant::now();
+            // seconds since the first sampled position at the end of each quarter
+            let mut marks: Vec<f64> = Vec::new();
+            let mut live = vec![true; lanes];
+            let (mut made, mut total) = (0, 0);
+            while made < count && live.iter().any(|&l| l) {
+                for j in 0..lanes {
+                    live[j] = live[j] && Some(next[j]) != stop;
+                }
+                if live[0] && tier == 0 {
+                    show(decode(tok, next[0]), &mut text);
+                }
+                let picked: Vec<[usize; 1]> = next.iter().map(|&id| [id]).collect();
+                let work: Vec<Option<&[usize]>> = (0..lanes).map(|j| live[j].then(|| picked[j].as_slice())).collect();
+                let stepping = work.iter().filter(|w| w.is_some()).count();
+                if stepping == 0 {
+                    break;
+                }
+                total += stepping;
+                made += 1;
+                if greedy {
+                    next = s.run_greedy(&rt, &work);
+                } else {
+                    let all = s.run(&rt, &work);
+                    for j in (0..lanes).filter(|&j| work[j].is_some()) {
+                        next[j] = sample(&all[j * vocab..(j + 1) * vocab], temp, topk, &mut rngs[j]);
+                    }
+                }
+                if made % (count / 4).max(1) == 0 {
+                    marks.push(t0.elapsed().as_secs_f64());
+                }
+            }
+            let seconds = t0.elapsed().as_secs_f64();
+            if tier == 0 {
+                println!("\n---");
+            }
+            let ended = if live.iter().any(|&l| !l) { ", lanes ended at end-of-text" } else { "" };
+            let pick = if greedy { ", device argmax" } else { "" };
+            println!(
+                "gen step (window {window}, {lanes} lanes, prompt in chunks of {chunk}{pick}): {made} runs, {total} {unit}s over all lanes in {seconds:.2}s: {:.1} {unit}s/s in all, {:.1} per lane, {:.2} ms/run (prompt of {} {unit}s: {prompt_seconds:.2}s){ended}",
+                total as f64 / seconds,
+                total as f64 / seconds / lanes as f64,
+                1e3 * seconds / made.max(1) as f64,
+                prompt_ids.len()
+            );
+            println!("ms/run by quarter: {}", quarters(&marks));
+            // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
+            // (of the program compiled last)
+            let top: usize = env_or("GEN_PROFILE", 0);
+            if top > 0 && tier + 1 == tiers.len() && pre.is_none() {
+                let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
+                let mut times: Vec<(f64, usize)> =
+                    s.prog.order().iter().map(|&i| (s.prog.time_kernel(&rt, i, 4), i)).collect();
+                let sum: f64 = times.iter().map(|t| t.0).sum();
+                times.sort_by(|a, b| b.0.total_cmp(&a.0));
+                println!("profile: {} kernels, {sum:.3} ms summed", times.len());
+                for (ms, i) in times.iter().take(top) {
+                    println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
                 }
             }
         }
-        if made % (count / 4).max(1) == 0 {
-            marks.push(t0.elapsed().as_secs_f64());
-        }
+        // `GEN_HOLD = s`: keep the programs for s seconds (device memory can be read off)
+        std::thread::sleep(std::time::Duration::from_secs(env_or("GEN_HOLD", 0)));
     }
-    let seconds = t0.elapsed().as_secs_f64();
-    drop(out);
-    println!("\n---");
-    // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
-    let top: usize = env_or("GEN_PROFILE", 0);
-    if let Some(s) = step.as_ref().filter(|_| top > 0) {
-        let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
-        let mut times: Vec<(f64, usize)> = s.prog.order().iter().map(|&i| (s.prog.time_kernel(&rt, i, 4), i)).collect();
-        let sum: f64 = times.iter().map(|t| t.0).sum();
-        times.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("profile: {} kernels, {sum:.3} ms summed", times.len());
-        for (ms, i) in times.iter().take(top) {
-            println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
-        }
-    }
-    let what = if mode == "step" {
-        format!("window {window}, {lanes} lanes, prompt in chunks of {chunk}")
-    } else {
-        format!("ctx {ctx}")
-    };
-    let ended = if live.iter().any(|&l| !l) { ", lanes ended at end-of-text" } else { "" };
-    println!(
-        "gen {mode} ({what}): {made} runs, {total} {unit}s over all lanes in {seconds:.2}s: {:.1} {unit}s/s in all, {:.1} per lane, {:.2} ms/run (prompt of {} {unit}s: {prompt_seconds:.2}s){ended}",
-        total as f64 / seconds,
-        total as f64 / seconds / lanes as f64,
-        1e3 * seconds / made.max(1) as f64,
-        prompt_ids.len()
-    );
-    let per = (count / 4).max(1) as f64;
-    let quarters: Vec<String> = marks
-        .iter()
-        .scan(0.0, |last, &m| {
-            let ms = 1e3 * (m - *last) / per;
-            *last = m;
-            Some(format!("{ms:.2}"))
-        })
-        .collect();
-    println!("ms/run by quarter: {}", quarters.join(" "));
     if let Ok(path) = std::env::var("GEN_OUT") {
         std::fs::write(&path, &text).unwrap();
         println!("wrote {path}");
