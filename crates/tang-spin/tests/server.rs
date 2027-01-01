@@ -78,7 +78,7 @@ fn streams_match_the_single_lane_program() {
     let (want_a, want_b) = (&want[0], &want[1]);
 
     let weights = SpinWeights::from_f32(&cfg, tensors(&cfg)).unwrap();
-    let opts = ServeOpts { lanes: vec![1, 2], chunk: 8, step: StepOpts::default() };
+    let opts = ServeOpts { lanes: vec![1, 2], chunk: 8, ..ServeOpts::lanes(2) };
     let server = SpinServer::start(cfg.clone(), weights, opts).expect("server");
     assert_eq!((server.vocab(), server.lanes(), server.seq()), (256, 2, 64));
     assert!(server.open(Vec::new(), false).is_err(), "empty prompt");

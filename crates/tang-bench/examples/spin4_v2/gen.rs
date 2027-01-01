@@ -54,12 +54,12 @@
 //!
 //! `GEN_PROMPT` (or `GEN_PROMPT_FILE`), `GEN_BYTES` (400 positions to
 //! sample), `GEN_TEMP` (0.8; 0 = greedy), `GEN_TOPK` (0 = all), `GEN_SEED`
-//! (1), `GEN_OUT=path` (raw bytes, prompt included), `GEN_GRAPH=0|1` (CUDA
-//! graph replay of a step; unset: on for a program without cuBLAS calls, so
-//! off under `TANG_CUBLAS=1` while the faults seen with that pair are open),
+//! (1), `GEN_OUT=path` (raw bytes, prompt included), `GEN_GRAPH=0` (no CUDA
+//! graph replay of a step),
 //! `GEN_ORTHO=0` (no re-orthonormalisation of the carried frames: one
 //! Newton step `F ← F·(3I − FᵀF)/2` per byte keeps rounding from adding up),
-//! `GEN_PROFILE=n` (the n slowest kernels of a step). The rate is printed
+//! `GEN_PROFILE=n` (the n slowest kernels of a step), `GEN_PHASES=1` (a
+//! run's time by part: launch, device, read-back, sampling). The rate is printed
 //! for the whole run and for each quarter of it.
 //!
 //! The step program covers the spin stack as the checkpoints use it: one
@@ -805,6 +805,11 @@ pub fn run(cfg: &Cfg) {
             let mut marks: Vec<f64> = Vec::new();
             let mut live = vec![true; lanes];
             let (mut made, mut total) = (0, 0);
+            // `GEN_PHASES=1`: where a run's time goes (each run is waited for, so the rate drops a little)
+            let (mut read_s, mut sample_s) = (0.0f64, 0.0f64);
+            if env_or("GEN_PHASES", 0) == 1 {
+                s.phases = Some(Default::default());
+            }
             while made < count && live.iter().any(|&l| l) {
                 for j in 0..lanes {
                     live[j] = live[j] && Some(next[j]) != stop;
@@ -820,13 +825,19 @@ pub fn run(cfg: &Cfg) {
                 }
                 total += stepping;
                 made += 1;
+                s.advance(&rt, &work);
+                let tr = Instant::now();
                 if greedy {
-                    next = s.run_greedy(&rt, &work);
+                    next = s.best(&rt);
+                    read_s += tr.elapsed().as_secs_f64();
                 } else {
-                    let all = s.run(&rt, &work);
+                    let all = s.logits(&rt);
+                    read_s += tr.elapsed().as_secs_f64();
+                    let ts = Instant::now();
                     for j in (0..lanes).filter(|&j| work[j].is_some()) {
                         next[j] = sample(&all[j * vocab..(j + 1) * vocab], temp, topk, &mut rngs[j]);
                     }
+                    sample_s += ts.elapsed().as_secs_f64();
                 }
                 if made % (count / 4).max(1) == 0 {
                     marks.push(t0.elapsed().as_secs_f64());
@@ -846,6 +857,20 @@ pub fn run(cfg: &Cfg) {
                 prompt_ids.len()
             );
             println!("ms/run by quarter: {}", quarters(&marks));
+            if let Some(p) = s.phases.take() {
+                let ms = |v: f64| 1e3 * v / p.runs.max(1) as f64;
+                let known = p.write + p.launch + p.wait + read_s + sample_s;
+                println!(
+                    "phases, ms/run over {} runs: write inputs {:.3}, launch {:.3}, wait for the device {:.3}, read back {:.3}, sample {:.3}, rest of the loop {:.3}",
+                    p.runs,
+                    ms(p.write),
+                    ms(p.launch),
+                    ms(p.wait),
+                    ms(read_s),
+                    ms(sample_s),
+                    ms(seconds - known)
+                );
+            }
             // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
             // (of the program compiled last)
             let top: usize = env_or("GEN_PROFILE", 0);

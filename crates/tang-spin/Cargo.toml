@@ -19,3 +19,7 @@ serde_json = "1"
 default = []
 # The step programs and the server (`step`, `server`): they run on tang-gpu's CUDA backend.
 cuda = ["tang-gpu/cuda"]
+
+[[example]]
+name = "serve_bench"
+required-features = ["cuda"]

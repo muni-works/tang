@@ -492,11 +492,8 @@ pub struct StepOpts {
     /// One Newton step `F ← F·(3I − FᵀF)/2` on the carried frames per run,
     /// which keeps rounding from adding up over a long text.
     pub ortho: bool,
-    /// Runs replay a captured CUDA graph instead of launching every kernel.
-    /// `None`: only for a program without cuBLAS kernels (`TANG_CUBLAS=1`
-    /// turns its plain matrix products into `sgemm` calls; replaying those
-    /// from a graph is held back while device faults seen with the pair in
-    /// training are open).
+    /// Runs replay a captured CUDA graph instead of launching every kernel
+    /// (`None`: yes).
     pub graph: Option<bool>,
 }
 
@@ -586,6 +583,20 @@ pub struct Lanes {
     lane: Vec<usize>,
     start: LaneState,
     capture: bool,
+    /// `Some`: every run is timed in its parts (and waited for).
+    pub phases: Option<Phases>,
+}
+
+/// Seconds of the runs of a step program, by part.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Phases {
+    /// Host: tokens and lane flags to the device, a graph capture when due.
+    pub write: f64,
+    /// Host: launching the kernels, or the graph.
+    pub launch: f64,
+    /// From the last launch until the device is done.
+    pub wait: f64,
+    pub runs: usize,
 }
 
 impl Lanes {
@@ -652,7 +663,7 @@ impl Lanes {
                 prog.has_input(k).then(|| prog.input(k))
             })
             .collect();
-        let capture = opts.graph.unwrap_or(built.cublas == 0);
+        let capture = opts.graph.unwrap_or(true);
         Self {
             prog,
             b,
@@ -668,6 +679,7 @@ impl Lanes {
             lane: sg.state.iter().map(|s| s.lane).collect(),
             start,
             capture,
+            phases: None,
         }
     }
 
@@ -687,27 +699,47 @@ impl Lanes {
         end - len..end
     }
 
-    /// Copy a lane's state out.
+    /// Copy a lane's state out (one wait for the device).
     pub fn save(&self, rt: &Runtime, lane: usize) -> LaneState {
         assert!(lane < self.b, "lane {lane} of {}", self.b);
-        let one = |(i, ((inp, _), s)): (usize, (&(TensorId, TensorId), &Vec<f32>))| {
-            if s.is_empty() {
-                return Vec::new();
-            }
-            self.prog.read_words(rt, *inp, self.carried(lane, i, s.len()))
-        };
-        LaneState(self.swaps.iter().zip(&self.start.0).enumerate().map(one).collect())
+        let parts: Vec<(TensorId, std::ops::Range<usize>)> = self
+            .swaps
+            .iter()
+            .zip(&self.start.0)
+            .enumerate()
+            .map(|(i, ((inp, _), s))| (*inp, self.carried(lane, i, s.len())))
+            .collect();
+        LaneState(self.prog.read_words_all(rt, &parts))
     }
 
-    /// Copy a state into a lane: the stream goes on from it.
+    /// Copy a state into a lane: the stream goes on from it (one wait for
+    /// the device).
     pub fn restore(&self, rt: &Runtime, lane: usize, state: &LaneState) {
         assert!(lane < self.b, "lane {lane} of {}", self.b);
         assert_eq!(state.0.len(), self.start.0.len(), "state of another model");
-        for (i, ((inp, _), s)) in self.swaps.iter().zip(&state.0).enumerate() {
-            assert_eq!(s.len(), self.start.0[i].len(), "state of another model or window");
-            if !s.is_empty() {
-                self.prog.write_words(rt, *inp, self.carried(lane, i, s.len()).start, s);
-            }
+        let parts: Vec<(TensorId, usize, &[f32])> = self
+            .swaps
+            .iter()
+            .zip(&state.0)
+            .enumerate()
+            .map(|(i, ((inp, _), s))| {
+                assert_eq!(s.len(), self.start.0[i].len(), "state of another model or window");
+                (*inp, self.carried(lane, i, s.len()).start, s.as_slice())
+            })
+            .collect();
+        self.prog.write_words_all(rt, &parts);
+    }
+
+    /// Lane `from_lane` of `from` (any step program of the model on this
+    /// runtime) into lane `lane`, on the device: queued behind the runs,
+    /// nothing comes to the host and nothing is waited for.
+    pub fn take(&self, rt: &Runtime, lane: usize, from: &Lanes, from_lane: usize) {
+        assert!(lane < self.b && from_lane < from.b, "lane out of range");
+        assert_eq!(self.start.0.len(), from.start.0.len(), "state of another model");
+        for (i, ((inp, _), s)) in self.swaps.iter().zip(&self.start.0).enumerate() {
+            assert_eq!(s.len(), from.start.0[i].len(), "state of another model or window");
+            let (dst, src) = (self.carried(lane, i, s.len()), from.carried(from_lane, i, s.len()));
+            self.prog.copy_words(rt, *inp, dst.start, &from.prog, from.swaps[i].0, src.start, s.len());
         }
     }
 
@@ -756,12 +788,24 @@ impl Lanes {
                 *slot = *id as f32;
             }
         }
-        self.prog.write(rt, self.tokens, &toks);
-        self.prog.write(rt, self.ctl, &ctl);
+        let t0 = Instant::now();
+        // queued with the kernels: nothing to wait for before the read-back
+        self.prog.write_queued(rt, self.tokens, &toks);
+        self.prog.write_queued(rt, self.ctl, &ctl);
         if self.capture && !self.prog.has_graph() {
             self.prog.capture(rt);
         }
+        let t1 = Instant::now();
         self.prog.run(rt);
+        let t2 = Instant::now();
+        if let Some(p) = self.phases.as_mut() {
+            // the launches return before the device is done: wait, so the two show apart
+            rt.sync();
+            p.wait += t2.elapsed().as_secs_f64();
+            p.write += (t1 - t0).as_secs_f64();
+            p.launch += (t2 - t1).as_secs_f64();
+            p.runs += 1;
+        }
         for &(a, b) in &self.swaps {
             self.prog.swap(a, b);
         }
@@ -791,7 +835,7 @@ pub fn prefill(rt: &Runtime, chunked: Option<&mut Lanes>, decode: &mut Lanes, id
             done += chunk.len();
         }
         if done > 0 {
-            decode.restore(rt, 0, &pre.save(rt, 0));
+            decode.take(rt, 0, pre, 0);
         }
     }
     for &id in &ids[done..] {
