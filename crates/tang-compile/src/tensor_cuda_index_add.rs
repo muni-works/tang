@@ -142,6 +142,23 @@ pub(crate) struct IndexAdd {
 }
 
 impl TensorGraph {
+    /// `Some(d)` when `t` holds its own coord `d`: an iota, or a reshape of
+    /// one that keeps the iota's dim whole (the same extent after the same
+    /// number of elements before it), as flattening `[b, t]` beside it does.
+    fn iota_dim(&self, t: TensorId) -> Option<usize> {
+        match self.nodes[t.n()].op {
+            Op::Iota(d) => Some(d),
+            Op::Reshape(src) => {
+                let d = self.iota_dim(src)?;
+                let dims = |x: TensorId| -> Vec<usize> { self.shape(x).iter().map(|k| k.n()).collect() };
+                let (from, to) = (dims(src), dims(t));
+                let before: usize = from[..d].iter().product();
+                (0..to.len()).find(|&k| to[k] == from[d] && to[..k].iter().product::<usize>() == before)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn index_add_plan(&self, root: usize, reads: &[TensorId]) -> Option<IndexAdd> {
         if self.nodes[root].inline || self.nodes[root].precision.storage != Format::F32 {
             return None;
@@ -175,9 +192,9 @@ impl TensorGraph {
             if a.view.gather.is_some() || a.view.guard {
                 return None;
             }
-            match &self.nodes[a.src.n()].op {
-                Op::Iota(_) => {}
-                _ => {
+            match self.iota_dim(a.src) {
+                Some(_) => {}
+                None => {
                     let s = storage(a.src);
                     if !reads.contains(&s) || self.nodes[s.n()].precision.storage != Format::F32 {
                         return None;
@@ -188,9 +205,9 @@ impl TensorGraph {
         // coord v reached by a var `v`: how each var depends on the out coords
         let deps = |u: u16| -> Vec<i64> {
             let a = &c.args[u as usize];
-            match &self.nodes[a.src.n()].op {
-                Op::Iota(dd) => a.view.forms[*dd].coefs.clone(),
-                _ => self.flat_addr(a, rank).coefs,
+            match self.iota_dim(a.src) {
+                Some(dd) => a.view.forms[dd].coefs.clone(),
+                None => self.flat_addr(a, rank).coefs,
             }
         };
         for (&p, &cp) in &d.vars {
@@ -198,7 +215,7 @@ impl TensorGraph {
                 continue;
             }
             let a = &c.args[p as usize];
-            let Op::Iota(dd) = self.nodes[a.src.n()].op else {
+            let Some(dd) = self.iota_dim(a.src) else {
                 continue;
             };
             let f = &a.view.forms[dd];
@@ -280,12 +297,12 @@ impl TensorGraph {
         };
         let var = |u: u16| -> String {
             let a = &c.args[u as usize];
-            match &self.nodes[a.src.n()].op {
-                Op::Iota(dd) => {
-                    let f = &a.view.forms[*dd];
+            match self.iota_dim(a.src) {
+                Some(dd) => {
+                    let f = &a.view.forms[dd];
                     format!("(float)({})", coord(&f.coefs, f.offset))
                 }
-                _ => {
+                None => {
                     let addr = self.flat_addr(a, rank);
                     let j = reads.iter().position(|&t| t == self.storage(a.src)).unwrap();
                     format!("b{j}[(long long)({})]", coord(&addr.coefs, addr.offset))

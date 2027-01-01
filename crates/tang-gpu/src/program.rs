@@ -2752,6 +2752,66 @@ mod tests {
         }
     }
 
+    /// CUDA: the index add is taken when the gated coord reaches the sum
+    /// through a reshape of its iota (an embedding backward after `[b, t]`
+    /// beside the table's dims is flattened), and matches the dense sum.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_index_add_through_a_reshaped_iota() {
+        use tang::Scalar;
+        use tang_compile::tensor::{Arg, Monoid, View};
+        let Some(rt) = Runtime::cuda() else { return };
+        // out[v, c] = sum_r [v = idx[r]] * grad[r, c], v read from an iota
+        // over [v, c, a, b] reshaped to [v, c, a·b]
+        let (n_v, a, b, d) = (16, 4, 8, 8);
+        let t = a * b;
+        let mut g = TensorGraph::new();
+        let idx = g.input(&[t]);
+        let grad = g.input(&[t, d]);
+        let iv4 = g.iota(&[n_v, d, a, b], 0);
+        let iv = g.reshape(iv4, &[n_v, d, t]).unwrap();
+        let scatter = g
+            .comp(
+                &[n_v, d],
+                &[t],
+                vec![
+                    Arg { src: iv, view: View::pick(3, &[Some(0), Some(1), Some(2)]) },
+                    Arg { src: idx, view: View::pick(3, &[Some(2)]) },
+                    Arg { src: grad, view: View::pick(3, &[Some(2), Some(1)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| {
+                    let diff = v[0] - v[1];
+                    let cond = tang_expr::ExprId::from_f64(0.25) - diff * diff;
+                    let gate = tang_expr::with_graph(|eg| {
+                        let one = eg.lit(1.0);
+                        let zero = eg.lit(0.0);
+                        eg.select(cond, one, zero)
+                    });
+                    vec![gate * v[2]]
+                },
+            )
+            .unwrap();
+        let v_idx: Vec<f32> = (0..t).map(|i| ((i * 5 + 3) % n_v) as f32).collect();
+        let v_grad: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut want = vec![0.0f32; n_v * d];
+        for r in 0..t {
+            for c in 0..d {
+                want[v_idx[r] as usize * d + c] += v_grad[r * d + c];
+            }
+        }
+        let prog = Program::compile(&rt, &g, &[scatter], &[&v_idx, &v_grad]);
+        assert!(
+            prog.program.kernels.iter().any(|k| k.source.contains("atomicAdd")),
+            "expected the index add through the reshaped iota"
+        );
+        prog.run(&rt);
+        let got = prog.read(&rt, scatter);
+        for i in 0..want.len() {
+            assert!((got[i] - want[i]).abs() < 1e-4, "mismatch at {i}: {} vs {}", got[i], want[i]);
+        }
+    }
+
     /// CUDA: flash attention with an all-masked row must return 0 (finite),
     /// never uniform weights and never NaN.
     #[cfg(feature = "cuda")]
