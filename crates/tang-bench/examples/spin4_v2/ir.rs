@@ -103,6 +103,9 @@ pub struct SpinOpts {
     pub banded: bool,
     /// Frames from the low-rank scan (rotor factors, no dense matrix).
     pub low: bool,
+    /// One kernel per Newton-Schulz step of `N⁻¹`: `X ← 2X − X·N·X` as a
+    /// single sum over two indices instead of two chained products.
+    pub ns_one: bool,
     /// v3: far memory. Per fiber a fixed-size state in the gauge frame,
     /// `S_t = α_t·(I − β·k̂_t·k̂_tᵀ)·S_{t−1} + β·k̂_t·v_tᵀ` (delta rule; `α_t` the
     /// recency contraction of `decay`, `β = σ(gate_f)`, unit keys), read as
@@ -835,8 +838,16 @@ fn spin_block(
             let nm = if step == ns_steps { nmat } else { nd };
             let l: &[Ix] = &[D(0), D(1), D(3)];
             let r: &[Ix] = &[D(0), D(3), D(2)];
-            let nx = ein(g, &[f, n, n], &[n], &[(nm, l), (xinv, r)], |a| a[0] * a[1]);
-            let xnx = ein(g, &[f, n, n], &[n], &[(xinv, l), (nx, r)], |a| a[0] * a[1]);
+            let xnx = if opts.ns_one {
+                let (a0, a1, a2): (&[Ix], &[Ix], &[Ix]) =
+                    (&[D(0), D(1), D(3)], &[D(0), D(3), D(4)], &[D(0), D(4), D(2)]);
+                ein(g, &[f, n, n], &[n, n], &[(xinv, a0), (nm, a1), (xinv, a2)], |a| {
+                    a[0] * a[1] * a[2]
+                })
+            } else {
+                let nx = ein(g, &[f, n, n], &[n], &[(nm, l), (xinv, r)], |a| a[0] * a[1]);
+                ein(g, &[f, n, n], &[n], &[(xinv, l), (nx, r)], |a| a[0] * a[1])
+            };
             xinv = g.map(&[xinv, xnx], |a| lit(2.0) * a[0] - a[1]).unwrap();
         }
         let ninv = xinv;
@@ -1042,16 +1053,34 @@ fn spin_block(
             );
             // scores over (b, h, i, j)
             let sp = [b, r, t, t];
-            let dot = ein(
-                g,
-                &sp,
-                &[n],
-                &[
-                    (q5, &[D(0), D(2), D(1), C(0), D(4)]),
-                    (k5, &[D(0), D(3), D(1), C(0), D(4)]),
-                ],
-                |a| a[0] * a[1],
-            );
+            // LM_ATTN_W=1 (full window): the routers' queries and keys are
+            // tensors of their own, so the scores and their two gradients
+            // are plain batched products
+            let stored = std::env::var("LM_ATTN_W").is_ok_and(|v| v == "1")
+                && !(opts.banded && opts.window > 0 && opts.window < t);
+            let dot = if stored {
+                let pick: &[Ix] = &[D(0), D(1), D(2), C(0), D(3)];
+                let qr = ein(g, &[b, t, r, n], &[], &[(q5, pick)], |a| a[0]);
+                let kr = ein(g, &[b, t, r, n], &[], &[(k5, pick)], |a| a[0]);
+                ein(
+                    g,
+                    &sp,
+                    &[n],
+                    &[(qr, &[D(0), D(2), D(1), D(4)]), (kr, &[D(0), D(3), D(1), D(4)])],
+                    |a| a[0] * a[1],
+                )
+            } else {
+                ein(
+                    g,
+                    &sp,
+                    &[n],
+                    &[
+                        (q5, &[D(0), D(2), D(1), C(0), D(4)]),
+                        (k5, &[D(0), D(3), D(1), C(0), D(4)]),
+                    ],
+                    |a| a[0] * a[1],
+                )
+            };
             if maps.is_some() && std::env::var("LM_NO_DOT_BAR").is_err() {
                 BARS.with(|b| b.borrow_mut().push(dot));
             }
@@ -1163,6 +1192,17 @@ fn spin_block(
             let mb = g.broadcast(m, &sp).unwrap();
             let p = g.map(&[masked, mb], |a| (a[0] - a[1]).exp()).unwrap();
             let l = g.reduce(p, 3, Monoid::sum()).unwrap();
+            // LM_ATTN_W=1: the normalised weights are one stored [b, r, t, t]
+            // buffer and the read is a plain product with them, so the
+            // softmax is not redone for every value coordinate
+            let (p, l) = if stored {
+                let w = ein(g, &sp, &[], &[(p, id4), (l, &[D(0), D(1), D(2), C(0)])], |a| a[0] / a[1]);
+                BARS.with(|b| b.borrow_mut().push(w));
+                let one = g.map(&[l], |_| lit(1.0)).unwrap();
+                (w, one)
+            } else {
+                (p, l)
+            };
             let o = ein(
                 g,
                 &p5,
