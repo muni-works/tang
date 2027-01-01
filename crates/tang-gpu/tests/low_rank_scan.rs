@@ -1,9 +1,12 @@
 //! The low-rank scan `S_t = (I + P_t·Q_tᵀ)·S_{t−1} + U_t` on CUDA (one
 //! block per line, two phases a step), against the f64 interpreter and
 //! the transpiled kernel, forward and backward, with `U` and from the
-//! identity. Skipped without CUDA.
+//! identity. Frames that are only applied to vectors (`S_tᵀ·x`, `S_t·v`)
+//! have a cotangent of two outer products: the fused backward takes the
+//! four vectors and matches the split backward built from a second scan.
+//! Skipped without CUDA.
 
-use tang_compile::tensor::{TensorGraph, TensorId};
+use tang_compile::tensor::{Arg, Form, Monoid, TensorGraph, TensorId, View};
 use tang_gpu::program::{BackendKind, Program, Runtime};
 
 fn rand_like(n: usize, seed: u64, scale: f64) -> Vec<f64> {
@@ -99,6 +102,70 @@ fn low_rank_scans_match_the_interpreter_and_the_transpiled_kernel() {
                 let st = tang_verify::stat(gv, pv, 1e-3);
                 assert!(st.rel_l2 < 1e-6, "n {n} m {mo} unit {unit} rev {rev} {name}: differs from the transpiled kernel, rel_l2 {}", st.rel_l2);
             }
+        }
+    }
+    // frames applied to vectors: bar = Sᵀ·x, mu = S·v, loss = Σ bar·w1 + mu·w2
+    // SAFETY: this test is the only one in its binary
+    unsafe { std::env::remove_var("TANG_NO_BLOCK_SCAN") };
+    let arg = |src: TensorId, dims: &[usize]| Arg {
+        src,
+        view: View { forms: dims.iter().map(|&d| Form::unit(5, d)).collect(), guard: false, gather: None },
+    };
+    let (b, tn, f, n, r) = (3usize, 40usize, 5usize, 18usize, 2usize);
+    let ins = vec![
+        rand_like(b * tn * f * n * r, 11, 0.3),
+        rand_like(b * tn * f * n * r, 12, 0.3),
+        rand_like(b * tn * f * n, 13, 1.0),
+        rand_like(b * tn * f * n, 14, 1.0),
+        rand_like(b * tn * f * n, 15, 1.0),
+        rand_like(b * tn * f * n, 16, 1.0),
+    ];
+    for rev in [false, true] {
+        let build = |split: bool| {
+            tang_compile::tensor::scan::low_rank_split_backward(split);
+            let mut g = TensorGraph::new();
+            let pi = g.input(&[b, tn, f, n, r]);
+            let qi = g.input(&[b, tn, f, n, r]);
+            let [x, v, w1, w2] = [(); 4].map(|_| g.input(&[b, tn, f, n]));
+            let s = g.low_rank_scan(pi, qi, None, 1, rev).unwrap();
+            let bar = g
+                .comp(&[b, tn, f, n], &[n], vec![arg(s, &[0, 1, 2, 4, 3]), arg(x, &[0, 1, 2, 4])], Some(Monoid::sum()), |a| {
+                    vec![a[0] * a[1]]
+                })
+                .unwrap();
+            let mu = g
+                .comp(&[b, tn, f, n], &[n], vec![arg(s, &[0, 1, 2, 3, 4]), arg(v, &[0, 1, 2, 4])], Some(Monoid::sum()), |a| {
+                    vec![a[0] * a[1]]
+                })
+                .unwrap();
+            let y = g.map(&[bar, w1, mu, w2], |a| a[0] * a[1] + a[2] * a[3]).unwrap();
+            let gr = g.backward(y, &[pi, qi, x, v]).unwrap();
+            tang_compile::tensor::scan::low_rank_split_backward(false);
+            (g, gr)
+        };
+        let (gs, grs) = build(true);
+        let want = gs.eval(&ins, &grs);
+        let (g, gr) = build(false);
+        let same = g.eval(&ins, &gr);
+        let f32s = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
+        let ins32: Vec<Vec<f32>> = ins.iter().map(|v| f32s(v)).collect();
+        let refs: Vec<&[f32]> = ins32.iter().map(|v| &v[..]).collect();
+        let p = Program::compile(&rt, &g, &gr, &refs);
+        let outer = p
+            .program
+            .kernels
+            .iter()
+            .filter(|k| k.source.contains("low-rank scan backward, one block per line") && k.source.contains("const float* ga = "))
+            .count();
+        assert!(outer > 0, "rev {rev}: the backward reads the cotangent's vectors");
+        p.run(&rt);
+        for (name, ((t, w), i)) in ["dP", "dQ", "dx", "dv"].iter().zip(gr.iter().zip(&want).zip(&same)) {
+            let st = tang_verify::stat(&f32s(i), &f32s(w), 1e-3);
+            assert!(st.norm_cpu > 0.0, "{name} is all zeros");
+            assert!(st.rel_l2 < 1e-6, "rev {rev} {name}: interpreter, outer against split, rel_l2 {}", st.rel_l2);
+            let st = tang_verify::stat(&p.read(&rt, *t), &f32s(w), 1e-3);
+            assert_eq!(st.nonfinite_gpu, 0);
+            assert!(st.rel_l2 < 1e-5, "rev {rev} {name}: rel_l2 {}", st.rel_l2);
         }
     }
 }

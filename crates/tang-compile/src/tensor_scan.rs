@@ -156,10 +156,22 @@ pub enum ScanKind {
     /// scan in one pass: inputs `[P, Q, S, G]` (`S` the scan's output,
     /// `G` its cotangent), output `[P…, n, 2r]` holding `∂P` in the
     /// first `r` columns and `∂Q` in the rest. The cotangent state `λ`
-    /// lives in the kernel and is never written out. `reverse` is the
+    /// lives in the kernel and is never written out. With inputs
+    /// `[P, Q, S, A, B]` the cotangent is the sum of outer products
+    /// `G_t = A_t·B_tᵀ` (`A, B [P…, n, k]`: what reads `S_tᵀ·x` and
+    /// `S_t·x` of the frames give) and is never built. `reverse` is the
     /// forward scan's direction. No backward of its own
     /// ([`low_rank_split_backward`] builds the differentiable form).
     LowRankGrad,
+}
+
+/// State entries per thread of a low-rank block kernel (`TANG_SCAN_EPT`,
+/// default 1: one thread per entry). More entries per thread keep more
+/// blocks resident at once; on a 3090 with 512 lines of an 18 x 18 state
+/// 2 and 4 measured the same step time as 1, the kernel is bound by the
+/// work per SM, not by how many blocks fit.
+fn scan_entries_per_thread(nm: usize) -> usize {
+    std::env::var("TANG_SCAN_EPT").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1, |e| e.clamp(1, nm))
 }
 
 thread_local! {
@@ -322,10 +334,18 @@ impl Scan {
                         for st in 0..tn {
                             let p = at(st);
                             let (pm, qm) = (&ins[0][p * n * r..], &ins[1][p * n * r..]);
-                            let g = &ins[3][p * n * n..];
+                            let kg = if ins.len() == 5 { shapes[3][shapes[3].len() - 1] } else { 0 };
+                            let g = |x: usize, c: usize| -> f64 {
+                                if ins.len() == 5 {
+                                    let (a, b) = (&ins[3][p * n * kg..], &ins[4][p * n * kg..]);
+                                    (0..kg).map(|k| a[x * kg + k] * b[c * kg + k]).sum()
+                                } else {
+                                    ins[3][p * n * n + x * n + c]
+                                }
+                            };
                             for x in 0..n {
                                 for c in 0..n {
-                                    let mut acc = lam[x * n + c] + g[x * n + c];
+                                    let mut acc = lam[x * n + c] + g(x, c);
                                     if st > 0 {
                                         let qn = &ins[1][at(st - 1) * n * r..];
                                         acc += (0..r).map(|k| qn[x * r + k] * z[k * n + c]).sum::<f64>();
@@ -748,6 +768,144 @@ impl TensorGraph {
             },
             so,
         ))
+    }
+
+    /// [`low_rank_grad`](Self::low_rank_grad) with the cotangent as
+    /// outer products: `G_t = A_t·B_tᵀ`, `a, b [P…, n, k]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn low_rank_grad_outer(
+        &mut self,
+        p: TensorId,
+        q: TensorId,
+        s: TensorId,
+        a: TensorId,
+        b: TensorId,
+        dim: usize,
+        reverse: bool,
+    ) -> Result<TensorId, ShapeError> {
+        let (sp, ss, sa) = (self.shape(p).to_vec(), self.shape(s).to_vec(), self.shape(a).to_vec());
+        let r = sp.len();
+        let ok = r >= 3
+            && sp == self.shape(q)
+            && sa == self.shape(b)
+            && ss.len() == r
+            && sa.len() == r
+            && ss[..r - 1] == sp[..r - 1]
+            && sa[..r - 1] == sp[..r - 1]
+            && ss[r - 1] == sp[r - 2]
+            && sa[r - 1].fixed().is_some()
+            && dim < r - 2;
+        let Some(rk) = sp.last().and_then(|d| d.fixed()).filter(|_| ok) else {
+            return err(format!("low_rank_grad_outer: P {sp:?}, S {ss:?}, A {sa:?}, dim {dim}"));
+        };
+        let mut so = sp;
+        so[r - 1] = Dim::Fixed(2 * rk);
+        Ok(self.push_scan(
+            Scan {
+                inputs: vec![p, q, s, a, b],
+                dim,
+                exclusive: false,
+                reverse,
+                kind: ScanKind::LowRankGrad,
+            },
+            so,
+        ))
+    }
+
+    /// `t [P…, n, n]` as a sum of outer products: every term a product of
+    /// one tensor read along the row dim and one along the column dim
+    /// (the cotangent of a frame field that is only ever applied to
+    /// vectors). `(row, col)` per term, each with its view in `t`'s space.
+    fn outer_terms(&self, t: TensorId) -> Option<Vec<(Arg, Arg)>> {
+        use tang_expr::Node;
+        let Op::Comp(c) = &self.nodes[t.n()].op else { return None };
+        if c.monoid.is_some() || !c.red.is_empty() || c.tuple != 0 || c.width() != 1 {
+            return None;
+        }
+        let rank = c.out.len();
+        let n = c.body.nodes_slice();
+        let at = |e: tang_expr::ExprId| n[e.index() as usize];
+        let units = |a: &Arg| {
+            !a.view.guard
+                && a.view.gather.is_none()
+                && a.view.forms.iter().all(|f| {
+                    f.offset == 0 && f.coefs.iter().all(|&c| c == 0 || c == 1) && f.coefs.iter().filter(|&&c| c == 1).count() == 1
+                })
+        };
+        let reads = |a: &Arg, d: usize| a.view.forms.iter().any(|f| f.coefs[d] == 1);
+        match at(c.body_outs[0]) {
+            Node::Mul(x, y) => {
+                let (Node::Var(x), Node::Var(y)) = (at(x), at(y)) else { return None };
+                let (ax, ay) = (&c.args[x as usize], &c.args[y as usize]);
+                if !units(ax) || !units(ay) {
+                    return None;
+                }
+                let (row, col) = (rank - 2, rank - 1);
+                match (reads(ax, row), reads(ax, col), reads(ay, row), reads(ay, col)) {
+                    (true, false, false, true) => Some(vec![(ax.clone(), ay.clone())]),
+                    (false, true, true, false) => Some(vec![(ay.clone(), ax.clone())]),
+                    _ => None,
+                }
+            }
+            Node::Add(x, y) => {
+                let mut terms = Vec::new();
+                for e in [x, y] {
+                    let Node::Var(v) = at(e) else { return None };
+                    let a = &c.args[v as usize];
+                    let same = a.view.forms.len() == rank
+                        && !a.view.guard
+                        && a.view.gather.is_none()
+                        && a.view.forms.iter().enumerate().all(|(d, f)| *f == Form::unit(rank, d));
+                    if !same {
+                        return None;
+                    }
+                    terms.extend(self.outer_terms(a.src)?);
+                }
+                Some(terms)
+            }
+            _ => None,
+        }
+    }
+
+    /// The factors of [`outer_terms`](Self::outer_terms) stacked:
+    /// `a, b [P…, n, k]` with `t = Σ_k a[…, i, k]·b[…, j, k]`.
+    fn outer_factors(&mut self, t: TensorId) -> Option<(TensorId, TensorId)> {
+        let terms = self.outer_terms(t)?;
+        if terms.is_empty() || terms.len() > 8 {
+            return None;
+        }
+        let shape = self.shape(t).to_vec();
+        let rank = shape.len();
+        let mut stack = |g: &mut Self, side: usize| -> Option<TensorId> {
+            // the factor's space: t's without the other matrix dim
+            let drop = if side == 0 { rank - 1 } else { rank - 2 };
+            let mut body = tang_expr::ExprGraph::new();
+            let mut args = Vec::new();
+            let mut outs = Vec::new();
+            for (k, term) in terms.iter().enumerate() {
+                let a = if side == 0 { &term.0 } else { &term.1 };
+                let forms = a
+                    .view
+                    .forms
+                    .iter()
+                    .map(|f| {
+                        let mut coefs = f.coefs.clone();
+                        coefs.remove(drop);
+                        Form { coefs, offset: f.offset }
+                    })
+                    .collect();
+                args.push(Arg { src: a.src, view: View { forms, guard: false, gather: None } });
+                outs.push(body.var(k as u16));
+            }
+            // a tuple comp's last out dim is its width
+            let mut out = shape[..rank - 2].to_vec();
+            out.push(shape[rank - 1]);
+            out.push(Dim::Fixed(terms.len()));
+            g.push_comp(Comp { out, tuple: 1, red: Vec::new(), args, body, body_outs: outs, monoid: None }).ok()
+        };
+        let a = stack(self, 0)?;
+        let b = stack(self, 1)?;
+        Some((a, b))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1249,7 +1407,11 @@ impl TensorGraph {
                     (unit, SPLIT_BACKWARD.with(|c| c.get()), rk.fixed())
                 {
                     // one pass: λ stays in the kernel, only ∂P, ∂Q are written
-                    let both = self.low_rank_grad(p, qt, out, dy, dim, sc.reverse)?;
+                    // a cotangent that is a few outer products is passed as its vectors
+                    let both = match self.outer_factors(dy) {
+                        Some((a, b)) => self.low_rank_grad_outer(p, qt, out, a, b, dim, sc.reverse)?,
+                        None => self.low_rank_grad(p, qt, out, dy, dim, sc.reverse)?,
+                    };
                     let mut half = |g: &mut Self, off: i64| {
                         let mut f: Vec<Form> = (0..r).map(|x| Form::unit(r, x)).collect();
                         f[q + 1] = shifted(r, q + 1, off);
@@ -2024,8 +2186,19 @@ impl TensorGraph {
                 writeln!(s, "        let p = (po * {tn}u + t) * {inner}u + pi;").unwrap();
                 writeln!(s, "        for (var i: u32 = 0u; i < {n}u; i = i + 1u) {{").unwrap();
                 writeln!(s, "            for (var c: u32 = 0u; c < {n}u; c = c + 1u) {{").unwrap();
-                let gv = load(fmt(tg), &bind(tg), &format!("(p * {n}u + i) * {n}u + c"));
-                writeln!(s, "                var acc: f32 = lam[i * {n}u + c] + {gv};").unwrap();
+                if let Some(&tb) = sc.inputs.get(4) {
+                    let sa = fixed(self.shape(tg));
+                    let kg = sa[sa.len() - 1];
+                    writeln!(s, "                var acc: f32 = lam[i * {n}u + c];").unwrap();
+                    writeln!(s, "                for (var k: u32 = 0u; k < {kg}u; k = k + 1u) {{").unwrap();
+                    let av = load(fmt(tg), &bind(tg), &format!("(p * {n}u + i) * {kg}u + k"));
+                    let bv = load(fmt(tb), &bind(tb), &format!("(p * {n}u + c) * {kg}u + k"));
+                    writeln!(s, "                    acc = acc + {av} * {bv};").unwrap();
+                    writeln!(s, "                }}").unwrap();
+                } else {
+                    let gv = load(fmt(tg), &bind(tg), &format!("(p * {n}u + i) * {n}u + c"));
+                    writeln!(s, "                var acc: f32 = lam[i * {n}u + c] + {gv};").unwrap();
+                }
                 writeln!(s, "                if (st > 0u) {{").unwrap();
                 writeln!(s, "                    for (var k: u32 = 0u; k < {r}u; k = k + 1u) {{").unwrap();
                 let qn = load(fmt(tq), &bind(tq), &format!("(pn * {n}u + i) * {r}u + k"));
@@ -2292,6 +2465,11 @@ impl TensorGraph {
                 format!("b{}", k.reads.iter().position(|&r| r == st).unwrap())
             };
             let nm = n * m;
+            // threads per block in the low-rank kernels: each walks `nm / th` state entries
+            let th = nm.div_ceil(scan_entries_per_thread(nm));
+            let each = format!(
+                "for (unsigned e = threadIdx.x; e < {nm}u; e += {th}u) {{ const unsigned i = e / {m}u, col = e % {m}u;"
+            );
             let mut s = String::new();
             if grad {
                 // per step: λ += Q'·z + G and S_prev into shared memory;
@@ -2311,7 +2489,7 @@ impl TensorGraph {
                     .collect();
                 writeln!(
                     s,
-                    "extern \"C\" __global__ void __launch_bounds__({nm}) main0({}, float* __restrict__ out, unsigned count) {{",
+                    "extern \"C\" __global__ void __launch_bounds__({th}) main0({}, float* __restrict__ out, unsigned count) {{",
                     params.join(", ")
                 )
                 .unwrap();
@@ -2319,7 +2497,6 @@ impl TensorGraph {
                 writeln!(s, "    const unsigned line = blockIdx.x;").unwrap();
                 writeln!(s, "    if (line >= {lines}u) return;").unwrap();
                 writeln!(s, "    const unsigned po = line / {inner}u, pi = line % {inner}u;").unwrap();
-                writeln!(s, "    const unsigned e = threadIdx.x, i = e / {n}u, col = e % {n}u;").unwrap();
                 // two copies of λ and S_prev: a step writes the new pair
                 // while the previous step's products still read the old
                 writeln!(s, "    __shared__ float lam[2][{nm}];").unwrap();
@@ -2351,7 +2528,18 @@ impl TensorGraph {
                 writeln!(s, "        const unsigned t = {cur};").unwrap();
                 writeln!(s, "        const unsigned p = (po * {tn}u + t) * {inner}u + pi;").unwrap();
                 writeln!(s, "        const unsigned nb = st & 1u, ob = nb ^ 1u;").unwrap();
-                writeln!(s, "        float acc = {gb}[(unsigned long long)p * {nm}u + e];").unwrap();
+                writeln!(s, "        {each}").unwrap();
+                if let Some(&tb) = sc.inputs.get(4) {
+                    let sa = fixed(self.shape(sc.inputs[3]));
+                    let kg = sa[sa.len() - 1];
+                    let bb = bind(tb);
+                    writeln!(s, "        const float* ga = {gb} + (unsigned long long)(p * {n}u + i) * {kg}u;").unwrap();
+                    writeln!(s, "        const float* gc = {bb} + (unsigned long long)(p * {n}u + col) * {kg}u;").unwrap();
+                    writeln!(s, "        float acc = 0.0f;").unwrap();
+                    writeln!(s, "        for (unsigned kk = 0u; kk < {kg}u; kk++) acc = acc + ga[kk] * gc[kk];").unwrap();
+                } else {
+                    writeln!(s, "        float acc = {gb}[(unsigned long long)p * {nm}u + e];").unwrap();
+                }
                 writeln!(s, "        if (st > 0u) {{").unwrap();
                 grads(&mut s, "            ", "ob");
                 writeln!(s, "            acc = acc + lam[ob][e];").unwrap();
@@ -2365,7 +2553,9 @@ impl TensorGraph {
                 writeln!(s, "        }}").unwrap();
                 writeln!(s, "        lam[nb][e] = acc;").unwrap();
                 writeln!(s, "        sv[nb][e] = sp_;").unwrap();
+                writeln!(s, "        }}").unwrap();
                 writeln!(s, "        __syncthreads();").unwrap();
+                writeln!(s, "        {each}").unwrap();
                 writeln!(s, "        if (e < {rn}u) {{").unwrap();
                 writeln!(s, "            const float* qc = {qb} + (unsigned long long)p * {}u + i;", n * r).unwrap();
                 writeln!(s, "            const float* pc = {pb} + (unsigned long long)p * {}u + i;", n * r).unwrap();
@@ -2377,14 +2567,17 @@ impl TensorGraph {
                 writeln!(s, "            w[e] = aw;").unwrap();
                 writeln!(s, "            z[e] = az;").unwrap();
                 writeln!(s, "        }}").unwrap();
+                writeln!(s, "        }}").unwrap();
                 writeln!(s, "        __syncthreads();").unwrap();
                 writeln!(s, "        pn = p;").unwrap();
                 writeln!(s, "    }}").unwrap();
+                writeln!(s, "    {each}").unwrap();
                 grads(&mut s, "    ", &format!("{}u", (tn - 1) & 1));
+                writeln!(s, "    }}").unwrap();
                 writeln!(s, "}}").unwrap();
                 k.source = s;
-                k.workgroup_size = nm as u32;
-                k.count = (lines * nm) as u32;
+                k.workgroup_size = th as u32;
+                k.count = (lines * th) as u32;
                 continue;
             }
             if low {
@@ -2404,7 +2597,7 @@ impl TensorGraph {
                     .collect();
                 writeln!(
                     s,
-                    "extern \"C\" __global__ void __launch_bounds__({nm}) main0({}, float* __restrict__ out, unsigned count) {{",
+                    "extern \"C\" __global__ void __launch_bounds__({th}) main0({}, float* __restrict__ out, unsigned count) {{",
                     params.join(", ")
                 )
                 .unwrap();
@@ -2412,12 +2605,11 @@ impl TensorGraph {
                 writeln!(s, "    const unsigned line = blockIdx.x;").unwrap();
                 writeln!(s, "    if (line >= {lines}u) return;").unwrap();
                 writeln!(s, "    const unsigned po = line / {inner}u, pi = line % {inner}u;").unwrap();
-                writeln!(s, "    const unsigned e = threadIdx.x, i = e / {m}u, col = e % {m}u;").unwrap();
                 writeln!(s, "    __shared__ float sv[{nm}];").unwrap();
                 writeln!(s, "    __shared__ float w[{}];", r * m).unwrap();
                 match ub {
-                    Some(_) => writeln!(s, "    sv[e] = 0.0f;").unwrap(),
-                    None => writeln!(s, "    sv[e] = i == col ? 1.0f : 0.0f;").unwrap(),
+                    Some(_) => writeln!(s, "    {each} sv[e] = 0.0f; }}").unwrap(),
+                    None => writeln!(s, "    {each} sv[e] = i == col ? 1.0f : 0.0f; }}").unwrap(),
                 }
                 writeln!(s, "    __syncthreads();").unwrap();
                 writeln!(s, "    for (unsigned st = 0u; st < {tn}u; st++) {{").unwrap();
@@ -2427,6 +2619,7 @@ impl TensorGraph {
                     writeln!(s, "        const unsigned t = st;").unwrap();
                 }
                 writeln!(s, "        const unsigned p = (po * {tn}u + t) * {inner}u + pi;").unwrap();
+                writeln!(s, "        {each}").unwrap();
                 writeln!(s, "        if (e < {}u) {{", r * m).unwrap();
                 writeln!(s, "            const float* qc = {qb} + (unsigned long long)p * {}u + i;", n * r).unwrap();
                 writeln!(s, "            float acc = 0.0f;").unwrap();
@@ -2435,7 +2628,9 @@ impl TensorGraph {
                 writeln!(s, "            }}").unwrap();
                 writeln!(s, "            w[e] = acc;").unwrap();
                 writeln!(s, "        }}").unwrap();
+                writeln!(s, "        }}").unwrap();
                 writeln!(s, "        __syncthreads();").unwrap();
+                writeln!(s, "        {each}").unwrap();
                 writeln!(s, "        const float* pr = {pb} + (unsigned long long)(p * {n}u + i) * {r}u;").unwrap();
                 match &ub {
                     Some(u) => writeln!(s, "        float acc = sv[e] + {u}[(p * {n}u + i) * {m}u + col];").unwrap(),
@@ -2446,12 +2641,13 @@ impl TensorGraph {
                 writeln!(s, "        }}").unwrap();
                 writeln!(s, "        sv[e] = acc;").unwrap();
                 writeln!(s, "        out[(p * {n}u + i) * {m}u + col] = acc;").unwrap();
+                writeln!(s, "        }}").unwrap();
                 writeln!(s, "        __syncthreads();").unwrap();
                 writeln!(s, "    }}").unwrap();
                 writeln!(s, "}}").unwrap();
                 k.source = s;
-                k.workgroup_size = nm as u32;
-                k.count = (lines * nm) as u32;
+                k.workgroup_size = th as u32;
+                k.count = (lines * th) as u32;
                 continue;
             }
             let (a, u) = (bind(sc.inputs[0]), bind(sc.inputs[1]));
