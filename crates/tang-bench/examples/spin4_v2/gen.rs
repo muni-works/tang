@@ -13,9 +13,17 @@
 //! - `window`: the reference. The forward program of `LM_CTX` positions on
 //!   the last `LM_CTX` bytes, read at the last one (frames restart at the
 //!   window's first byte once the text is longer than it).
-//! - `check`: the first `LM_CTX` validation bytes through both; worst
-//!   difference of the next-byte probabilities over all positions (fails
-//!   above `GEN_TOL`, default 5e-5).
+//! - `check`: the first `LM_CTX` validation positions through both; worst
+//!   difference of the next-token probabilities over all positions (fails
+//!   above `GEN_TOL`, default 5e-5). With lanes: staggered and idle lanes,
+//!   a state saved and restored, a prompt prefilled in chunks (see `check`).
+//!
+//! The step program has `b` lanes: streams that share a run, each with its
+//! own state, a lane without work keeping it (`GEN_LANES`, default 1: that
+//! many samples from the prompt at once, the first one printed). A second
+//! program takes a prompt `GEN_CHUNK` tokens per run (default 1: no such
+//! program). A lane's state can be copied out and into any lane of any
+//! step program of the model (`Lanes::save`, `restore`).
 //!
 //! - `tokcheck`: the tokenizer against a shard (`GEN_SHARD=<file.u16>`):
 //!   its documents decoded and encoded again must give the same ids.
@@ -191,36 +199,77 @@ fn derive_host(
 /// The step graph: inputs, outputs and the carried state.
 struct StepGraph {
     graph: TensorGraph,
-    /// `[1]`: the byte.
-    token: TensorId,
+    /// `[b, t]`: each lane's next `t` tokens.
+    tokens: TensorId,
+    /// `[b]`: 1 = the lane takes its tokens, 0 = it keeps its state.
+    ctl: TensorId,
     /// The weights, in `Cfg::init` order.
     params: Vec<TensorId>,
     /// Per block `[N⁻¹, β, c, mixer]`.
     derived: Vec<[TensorId; 4]>,
-    /// `[vocab]`.
+    /// `[b, vocab]`: after each lane's last token.
     logits: TensorId,
-    /// `(state in, state out, value before the first byte)`.
-    state: Vec<(TensorId, TensorId, Vec<f64>)>,
+    state: Vec<StateIo>,
     /// Intermediates kept as buffers.
     bars: Vec<TensorId>,
 }
 
-/// One position of one `spin_block` (`x [1, 1, d]`) from the carried state.
-/// `w` holds the block's weights in graph order, `der` its derived constants.
+/// One carried tensor, `[b, …]`. What a lane carries from run to run is the
+/// last `start.len()` values of its part; `start` is that before the first
+/// token (the values in front of it are rewritten by every run).
+struct StateIo {
+    input: TensorId,
+    output: TensorId,
+    /// values per lane
+    lane: usize,
+    start: Vec<f64>,
+}
+
+/// `F·(3I − FᵀF)/2` of frames `[b, f, n, n]`: one Newton step back onto the rotations.
+fn ortho_step(g: &mut TensorGraph, frame: TensorId, bars: &mut Vec<TensorId>) -> TensorId {
+    let s: Vec<usize> = g.shape(frame).iter().map(|d| d.n()).collect();
+    let n = s[3];
+    let gram = ein(
+        g,
+        &s,
+        &[n],
+        &[(frame, &[D(0), D(1), D(4), D(2)]), (frame, &[D(0), D(1), D(4), D(3)])],
+        |a| a[0] * a[1],
+    );
+    let fg = ein(
+        g,
+        &s,
+        &[n],
+        &[(frame, &[D(0), D(1), D(2), D(4)]), (gram, &[D(0), D(1), D(4), D(3)])],
+        |a| a[0] * a[1],
+    );
+    bars.extend([frame, gram, fg]);
+    g.map(&[frame, fg], |a| lit(1.5) * a[0] - lit(0.5) * a[1]).unwrap()
+}
+
+/// `t` positions of one `spin_block` (`x [b, t, d]`) for `b` lanes, from the
+/// carried state. `w` holds the block's weights in graph order, `der` its
+/// derived constants. A lane with `ctl = 0` keeps its state.
+///
+/// The window is carried oldest first with the chunk at its end: `w − 1 + t`
+/// rows, of which a run keeps the last `w − 1` and appends its `t`; position
+/// `i` of the chunk then reads rows `i ..= i + w − 1`.
 #[allow(clippy::too_many_arguments)]
 fn step_block(
     g: &mut TensorGraph,
     x: TensorId,
+    ctl: TensorId,
     f: usize,
     window: usize,
     opts: &SpinOpts,
     w: &[TensorId],
     der: [TensorId; 4],
     ortho: bool,
-    state: &mut Vec<(TensorId, TensorId, Vec<f64>)>,
+    state: &mut Vec<StateIo>,
     bars: &mut Vec<TensorId>,
 ) -> TensorId {
-    let d = g.shape(x)[2].n();
+    let s: Vec<usize> = g.shape(x).iter().map(|d| d.n()).collect();
+    let (b, t, d) = (s[0], s[1], s[2]);
     let n = d / f;
     let half = d / 2;
     let (conn_u, conn_v, catalyst_gate, salience, anchor) = (w[0], w[1], w[5], w[6], w[7]);
@@ -234,196 +283,235 @@ fn step_block(
     let r = if opts.route > 0 { opts.route } else { f };
     assert!(f % r == 0, "LM_ROUTE must divide LM_FIBERS");
     let gs = f / r;
+    let keep = window - 1;
+    let rows = keep + t;
+    let last = t as i64 - 1;
 
-    let id1: &[Ix] = &[D(0)];
     let id2: &[Ix] = &[D(0), D(1)];
     let id3: &[Ix] = &[D(0), D(1), D(2)];
     let id4: &[Ix] = &[D(0), D(1), D(2), D(3)];
-    let p4 = [1, 1, f, n];
-    let p3 = [1, 1, f];
-    // a per-position fiber vector `[1, 1, f, n]` read over (f, n)
-    let fv: &[Ix] = &[C(0), C(0), D(0), D(1)];
+    let id5: &[Ix] = &[D(0), D(1), D(2), D(3), D(4)];
+    let lane: &[Ix] = &[D(0)];
+    let p4 = [b, t, f, n];
+    let p3 = [b, t, f];
+    // new where the lane runs, old where it holds
+    let held = |a: &[ExprId], new: ExprId, old: usize, ctl: usize| select(a[ctl] - lit(0.5), new, a[old]);
 
     let x4 = g.reshape(x, &p4).unwrap();
     let psi = normalize_fibers(g, x4);
-    let psi3 = g.reshape(psi, &[1, 1, d]).unwrap();
+    let psi3 = g.reshape(psi, &[b, t, d]).unwrap();
     let u = linear_nt(g, psi3, conn_u);
     let v = linear_nt(g, psi3, conn_v);
     let (u, v) = (g.reshape(u, &p4).unwrap(), g.reshape(v, &p4).unwrap());
     bars.extend([psi, u, v]);
 
-    // the frame: F_t = U_t·F_{t−1}, U = I + P·Qᵀ (`frames_of`, low rank)
-    let uu = ein(g, &[f], &[n], &[(u, fv), (u, fv)], |a| a[0] * a[1]);
-    let vv = ein(g, &[f], &[n], &[(v, fv), (v, fv)], |a| a[0] * a[1]);
-    let uv = ein(g, &[f], &[n], &[(u, fv), (v, fv)], |a| a[0] * a[1]);
-    let coef = |g: &mut TensorGraph, which: usize| {
-        ein(g, &[f], &[], &[(uu, id1), (vv, id1), (uv, id1)], move |a| {
-            let (s1, s2) = rotor_coefs(a[0], a[1], a[2]);
-            match which {
-                0 => ExprId::ZERO - s2 * a[1],
-                1 => s2 * a[2] + s1,
-                2 => s2 * a[2] - s1,
-                _ => ExprId::ZERO - s2 * a[0],
-            }
-        })
-    };
-    let (m00, m10, m01, m11) = (coef(g, 0), coef(g, 1), coef(g, 2), coef(g, 3));
-    let frame_in = g.input(&[f, n, n]);
-    let row: &[Ix] = &[C(0), C(0), D(0), D(2)];
-    let uf = ein(g, &[f, n], &[n], &[(u, row), (frame_in, &[D(0), D(2), D(1)])], |a| a[0] * a[1]);
-    let vf = ein(g, &[f, n], &[n], &[(v, row), (frame_in, &[D(0), D(2), D(1)])], |a| a[0] * a[1]);
-    bars.extend([m00, m10, m01, m11, uf, vf]);
-    let col: &[Ix] = &[D(0), D(2)];
-    let mut frame = ein(
-        g,
-        &[f, n, n],
-        &[],
-        &[
-            (frame_in, id3),
-            (u, fv),
-            (v, fv),
-            (uf, col),
-            (vf, col),
-            (m00, id1),
-            (m10, id1),
-            (m01, id1),
-            (m11, id1),
-        ],
-        |a| a[0] + (a[5] * a[1] + a[6] * a[2]) * a[3] + (a[7] * a[1] + a[8] * a[2]) * a[4],
-    );
-    if ortho {
+    // frames F_i = U_i·F_{i−1} of the chunk (`[b, t, f, n, n]`) and the one carried on
+    let frame_in = g.input(&[b, f, n, n]);
+    let (frames, frame_last) = if t == 1 {
+        // U = I + P·Qᵀ (`frames_of`, low rank), applied to the carried frame
+        let fv: &[Ix] = &[D(0), C(0), D(1), D(2)];
+        let uu = ein(g, &[b, f], &[n], &[(u, fv), (u, fv)], |a| a[0] * a[1]);
+        let vv = ein(g, &[b, f], &[n], &[(v, fv), (v, fv)], |a| a[0] * a[1]);
+        let uv = ein(g, &[b, f], &[n], &[(u, fv), (v, fv)], |a| a[0] * a[1]);
+        let coef = |g: &mut TensorGraph, which: usize| {
+            ein(g, &[b, f], &[], &[(uu, id2), (vv, id2), (uv, id2)], move |a| {
+                let (s1, s2) = rotor_coefs(a[0], a[1], a[2]);
+                match which {
+                    0 => ExprId::ZERO - s2 * a[1],
+                    1 => s2 * a[2] + s1,
+                    2 => s2 * a[2] - s1,
+                    _ => ExprId::ZERO - s2 * a[0],
+                }
+            })
+        };
+        let (m00, m10, m01, m11) = (coef(g, 0), coef(g, 1), coef(g, 2), coef(g, 3));
+        let row: &[Ix] = &[D(0), C(0), D(1), D(3)];
+        let fin: &[Ix] = &[D(0), D(1), D(3), D(2)];
+        let uf = ein(g, &[b, f, n], &[n], &[(u, row), (frame_in, fin)], |a| a[0] * a[1]);
+        let vf = ein(g, &[b, f, n], &[n], &[(v, row), (frame_in, fin)], |a| a[0] * a[1]);
+        bars.extend([m00, m10, m01, m11, uf, vf]);
+        let col: &[Ix] = &[D(0), D(1), D(3)];
+        let frame = ein(
+            g,
+            &[b, f, n, n],
+            &[],
+            &[
+                (frame_in, id4),
+                (u, fv),
+                (v, fv),
+                (uf, col),
+                (vf, col),
+                (m00, id2),
+                (m10, id2),
+                (m01, id2),
+                (m11, id2),
+            ],
+            |a| a[0] + (a[5] * a[1] + a[6] * a[2]) * a[3] + (a[7] * a[1] + a[8] * a[2]) * a[4],
+        );
+        let frame = if ortho { ortho_step(g, frame, bars) } else { frame };
         bars.push(frame);
-        let gram = ein(
+        (g.reshape(frame, &[b, 1, f, n, n]).unwrap(), frame)
+    } else {
+        // the chunk's own running product from the identity, times the carried frame
+        let own = frames_of(g, u, v, true);
+        let frames = ein(
             g,
-            &[f, n, n],
+            &[b, t, f, n, n],
             &[n],
-            &[(frame, &[D(0), D(3), D(1)]), (frame, &[D(0), D(3), D(2)])],
+            &[(own, &[D(0), D(1), D(2), D(3), D(5)]), (frame_in, &[D(0), D(2), D(5), D(4)])],
             |a| a[0] * a[1],
         );
-        let fg = ein(
-            g,
-            &[f, n, n],
-            &[n],
-            &[(frame, &[D(0), D(1), D(3)]), (gram, &[D(0), D(3), D(2)])],
-            |a| a[0] * a[1],
-        );
-        bars.extend([gram, fg]);
-        frame = g.map(&[frame, fg], |a| lit(1.5) * a[0] - lit(0.5) * a[1]).unwrap();
-    }
+        bars.extend([own, frames]);
+        let end = ein(g, &[b, f, n, n], &[], &[(frames, &[D(0), C(last), D(1), D(2), D(3)])], |a| a[0]);
+        (frames, if ortho { ortho_step(g, end, bars) } else { end })
+    };
+    let frame_out = ein(g, &[b, f, n, n], &[], &[(frame_last, id4), (frame_in, id4), (ctl, lane)], |a| {
+        held(a, a[0], 1, 2)
+    });
     let eye_f: Vec<f64> = (0..f * n * n).map(|i| if (i / n) % n == i % n { 1.0 } else { 0.0 }).collect();
-    state.push((frame_in, frame, eye_f));
+    state.push(StateIo { input: frame_in, output: frame_out, lane: f * n * n, start: eye_f });
 
     // canonical gauge: ψ̄ = Fᵀ·ψ
     let bar = ein(
         g,
-        &[f, n],
+        &p4,
         &[n],
-        &[(frame, &[D(0), D(2), D(1)]), (psi, &[C(0), C(0), D(0), D(2)])],
+        &[(frames, &[D(0), D(1), D(2), D(4), D(3)]), (psi, &[D(0), D(1), D(2), D(4)])],
         |a| a[0] * a[1],
     );
     bars.push(bar);
-    let p5 = [r, gs, n];
+    let p5 = [b, t, r, gs, n];
     let bar5 = g.reshape(bar, &p5).unwrap();
     let psi5 = g.reshape(psi, &p5).unwrap();
-    let sal3 = g.reshape(salience, &p5).unwrap();
+    let sal3 = g.reshape(salience, &[r, gs, n]).unwrap();
     let beta2 = g.reshape(beta, &[r, gs]).unwrap();
-    let anchor3 = g.reshape(anchor, &p5).unwrap();
-    let router: &[Ix] = &[D(0), C(0), D(1)];
-    let sal = ein(g, &[r], &[n], &[(sal3, router), (psi5, router)], |a| a[0] * a[1]);
-    // recency step of this position, softplus(w·ψ + b) of the router fibers
-    let dec = decay_w.map(|(dw, db)| {
-        let dw3 = g.reshape(dw, &p5).unwrap();
+    let anchor3 = g.reshape(anchor, &[r, gs, n]).unwrap();
+    let router_w: &[Ix] = &[D(2), C(0), D(3)];
+    let router: &[Ix] = &[D(0), D(1), D(2), C(0), D(3)];
+    let sal = ein(g, &[b, t, r], &[n], &[(sal3, router_w), (psi5, router)], |a| a[0] * a[1]);
+    bars.push(sal);
+    // recency lost up to each position of the chunk: Σ_{k ≤ i} softplus(w·ψ_k + b), router fibers
+    let cum = decay_w.map(|(dw, db)| {
+        let dw3 = g.reshape(dw, &[r, gs, n]).unwrap();
         let db2 = g.reshape(db, &[r, gs]).unwrap();
-        let lin = ein(g, &[r], &[n], &[(dw3, router), (psi5, router)], |a| a[0] * a[1]);
-        let st = ein(g, &[r], &[], &[(lin, id1), (db2, &[D(0), C(0)])], |a| {
+        let lin = ein(g, &[b, t, r], &[n], &[(dw3, router_w), (psi5, router)], |a| a[0] * a[1]);
+        let st = ein(g, &[b, t, r], &[], &[(lin, id3), (db2, &[D(2), C(0)])], |a| {
             (lit(1.0) + (a[0] + a[1]).exp()).ln()
         });
         bars.push(st);
-        st
+        if t == 1 {
+            return st;
+        }
+        let mask = causal(g, t);
+        let cum = ein(g, &[b, t, r], &[t], &[(st, &[D(0), D(3), D(2)]), (mask, &[D(1), D(3)])], |a| {
+            a[0] * a[1].exp()
+        });
+        bars.push(cum);
+        cum
     });
-    bars.push(sal);
 
-    // the window: slot 0 is this position, slot k the one k bytes back
-    let wn = window;
-    let slot = g.iota(&[wn], 0);
-    let keys_in = g.input(&[wn, r, n]);
-    let vals_in = g.input(&[wn, r, gs, n]);
-    let offs_in = g.input(&[wn, r]);
+    // the window, oldest first: the rows kept, then the chunk
+    let keys_in = g.input(&[b, rows, r, n]);
+    let vals_in = g.input(&[b, rows, r, gs, n]);
+    let offs_in = g.input(&[b, rows, r]);
+    let (tt, kk) = (t as i64, keep as i64);
     let keys = ein(
         g,
-        &[wn, r, n],
+        &[b, rows, r, n],
         &[],
-        &[(keys_in, &[Shift(0, 1), D(1), D(2)]), (bar5, &[D(1), C(0), D(2)]), (slot, id1)],
-        |a| select(lit(0.5) - a[2], a[1], a[0]),
+        &[
+            (keys_in, &[D(0), Shift(1, -tt), D(2), D(3)]),
+            (bar5, &[D(0), Shift(1, kk), D(2), C(0), D(3)]),
+            (keys_in, id4),
+            (ctl, lane),
+        ],
+        |a| held(a, a[0] + a[1], 2, 3),
     );
     let vals = ein(
         g,
-        &[wn, r, gs, n],
+        &[b, rows, r, gs, n],
         &[],
-        &[(vals_in, &[Shift(0, 1), D(1), D(2), D(3)]), (bar5, &[D(1), D(2), D(3)]), (slot, id1)],
-        |a| select(lit(0.5) - a[2], a[1], a[0]),
+        &[
+            (vals_in, &[D(0), Shift(1, -tt), D(2), D(3), D(4)]),
+            (bar5, &[D(0), Shift(1, kk), D(2), D(3), D(4)]),
+            (vals_in, id5),
+            (ctl, lane),
+        ],
+        |a| held(a, a[0] + a[1], 2, 3),
     );
-    // every older key loses this position's recency step
-    let mut oargs: Vec<(TensorId, &[Ix])> =
-        vec![(offs_in, &[Shift(0, 1), D(1)]), (sal, &[D(1)]), (slot, id1)];
-    if let Some(st) = dec {
-        oargs.push((st, &[D(1)]));
+    // score offset of each row before the chunk's recency: a kept row's own,
+    // a chunk row's salience plus the recency up to it (taken off again below)
+    let (kept, fresh): (&[Ix], &[Ix]) = (&[D(0), Shift(1, -tt), D(2)], &[D(0), Shift(1, kk), D(2)]);
+    let mut eargs: Vec<(TensorId, &[Ix])> = vec![(offs_in, kept), (sal, fresh)];
+    if let Some(c) = cum {
+        eargs.push((c, fresh));
     }
-    let dec_on = dec.is_some();
-    let offs = ein(g, &[wn, r], &[], &oargs, |a| {
-        let old = if dec_on { a[0] - a[3] } else { a[0] };
-        select(lit(0.5) - a[2], a[1], old)
+    let dec_on = cum.is_some();
+    let base = ein(g, &[b, rows, r], &[], &eargs, |a| if dec_on { a[0] + a[1] + a[2] } else { a[0] + a[1] });
+    bars.push(base);
+    // carried on: every row has lost the whole chunk's recency
+    let mut oargs: Vec<(TensorId, &[Ix])> = vec![(base, id3), (offs_in, id3), (ctl, lane)];
+    let at_end: &[Ix] = &[D(0), C(last), D(2)];
+    if let Some(c) = cum {
+        oargs.push((c, at_end));
+    }
+    let offs = ein(g, &[b, rows, r], &[], &oargs, |a| {
+        let new = if dec_on { a[0] - a[3] } else { a[0] };
+        held(a, new, 1, 2)
     });
-    state.push((keys_in, keys, vec![0.0; wn * r * n]));
-    state.push((vals_in, vals, vec![0.0; wn * f * n]));
-    state.push((offs_in, offs, vec![-1e30; wn * r]));
+    state.push(StateIo { input: keys_in, output: keys, lane: rows * r * n, start: vec![0.0; keep * r * n] });
+    state.push(StateIo { input: vals_in, output: vals, lane: rows * f * n, start: vec![0.0; keep * f * n] });
+    state.push(StateIo { input: offs_in, output: offs, lane: rows * r, start: vec![-1e30; keep * r] });
 
-    // scores over (router, slot): β·⟨ψ̄, key⟩ + offset
+    // scores over (lane, router, position i, k back): β·⟨ψ̄_i, key⟩ + offset, row i + w − 1 − k
+    let sp = [b, r, t, window];
     let dot = ein(
         g,
-        &[r, wn],
+        &sp,
         &[n],
-        &[(bar5, &[D(0), C(0), D(2)]), (keys, &[D(1), D(0), D(2)])],
+        &[(bar5, &[D(0), D(2), D(1), C(0), D(4)]), (keys, &[D(0), Back(2, 3, kk), D(1), D(4)])],
         |a| a[0] * a[1],
     );
-    let masked = ein(
-        g,
-        &[r, wn],
-        &[],
-        &[(dot, id2), (beta2, &[D(0), C(0)]), (offs, &[D(1), D(0)])],
-        |a| a[0] * a[1] + a[2],
-    );
-    let m = g.reduce(masked, 1, Monoid::max()).unwrap();
-    let mb = g.broadcast(m, &[r, wn]).unwrap();
+    let back: &[Ix] = &[D(0), Back(2, 3, kk), D(1)];
+    let mut margs: Vec<(TensorId, &[Ix])> = vec![(dot, id4), (beta2, &[D(1), C(0)]), (base, back)];
+    if let Some(c) = cum {
+        margs.push((c, &[D(0), D(2), D(1)]));
+    }
+    let masked = ein(g, &sp, &[], &margs, |a| {
+        let sc = a[0] * a[1] + a[2];
+        if dec_on { sc - a[3] } else { sc }
+    });
+    let m = g.reduce(masked, 3, Monoid::max()).unwrap();
+    let mb = g.broadcast(m, &sp).unwrap();
     let p = g.map(&[masked, mb], |a| (a[0] - a[1]).exp()).unwrap();
-    let l = g.reduce(p, 1, Monoid::sum()).unwrap();
+    let l = g.reduce(p, 3, Monoid::sum()).unwrap();
     let o = ein(
         g,
         &p5,
-        &[wn],
-        &[(p, &[D(0), D(3)]), (vals, &[D(3), D(0), D(1), D(2)])],
+        &[window],
+        &[(p, &[D(0), D(2), D(1), D(5)]), (vals, &[D(0), Back(1, 5, kk), D(2), D(3), D(4)])],
         |a| a[0] * a[1],
     );
     let mu5 = ein(
         g,
         &p5,
         &[],
-        &[(o, id3), (l, &[D(0), C(0)]), (anchor3, id3)],
+        &[(o, id5), (l, &[D(0), D(2), D(1), C(0)]), (anchor3, &[D(2), D(3), D(4)])],
         |a| a[0] / a[1] + a[2],
     );
     bars.extend([dot, masked, p, l, o, mu5]);
-    let mu_bar = g.reshape(mu5, &[f, n]).unwrap();
+    let mu_bar = g.reshape(mu5, &p4).unwrap();
     // back to the fiber: μ = F·(μ̄ + anchor)
     let mu = ein(
         g,
         &p4,
         &[n],
-        &[(frame, &[D(2), D(3), D(4)]), (mu_bar, &[D(2), D(4)])],
+        &[(frames, &[D(0), D(1), D(2), D(3), D(4)]), (mu_bar, &[D(0), D(1), D(2), D(4)])],
         |a| a[0] * a[1],
     );
 
-    // from here on `spin_block` at b = t = 1: Cayley step by Woodbury, mixer,
-    // gated rotation, feed-forward, back onto the spheres
+    // from here on `spin_block`: Cayley step by Woodbury, mixer, gated
+    // rotation, feed-forward, back onto the spheres
     let nv: &[Ix] = &[D(2), D(3), D(4)];
     let vk: &[Ix] = &[D(0), D(1), D(2), D(4)];
     let av = ein(g, &p4, &[n], &[(ninv, nv), (mu, vk)], |a| a[0] * a[1]);
@@ -458,11 +546,11 @@ fn step_block(
         |a| lit(2.0) * (a[0] - a[1] * a[3] - a[0] * a[4]) - a[2],
     );
     bars.extend([mu, av, bv, ma, mbv, pa, pb, g1, g2, y]);
-    let post = g.reshape(y, &[1, 1, d]).unwrap();
+    let post = g.reshape(y, &[b, t, d]).unwrap();
     let mixed = linear_nt(g, post, mix);
     let gate = linear_nt(g, post, catalyst_gate);
     bars.extend([mixed, gate]);
-    let mixed = g.reshape(mixed, &[1, 1, half, 2]).unwrap();
+    let mixed = g.reshape(mixed, &[b, t, half, 2]).unwrap();
     let rotated = givens(g, mixed, &[(gate, id3)], |a| {
         let th = a[0].tanh();
         (th.cos(), th.sin())
@@ -470,7 +558,7 @@ fn step_block(
     bars.push(rotated);
     let rotated = match ff_w {
         Some((w1, b1, w2)) => {
-            let r3 = g.reshape(rotated, &[1, 1, d]).unwrap();
+            let r3 = g.reshape(rotated, &[b, t, d]).unwrap();
             let h = linear_nt(g, r3, w1);
             let h = add_bias(g, h, b1);
             let h = g.map(&[h], |a| a[0] * (lit(1.0) / (lit(1.0) + (-a[0]).exp()))).unwrap();
@@ -483,11 +571,11 @@ fn step_block(
     };
     let out = normalize_fibers(g, rotated);
     bars.push(out);
-    g.reshape(out, &[1, 1, d]).unwrap()
+    g.reshape(out, &[b, t, d]).unwrap()
 }
 
-/// The whole stack for one byte.
-fn step_graph(cfg: &Cfg, window: usize, ortho: bool) -> StepGraph {
+/// The whole stack for `t` tokens of each of `b` lanes.
+fn step_graph(cfg: &Cfg, window: usize, b: usize, t: usize, ortho: bool) -> StepGraph {
     let opts = cfg.opts();
     assert!(
         cfg.spin() && cfg.hybrid() == 0 && !core_mode() && settle_cfg().is_none() && env_or("LM_LOOP", 1usize) == 1,
@@ -513,14 +601,14 @@ fn step_graph(cfg: &Cfg, window: usize, ortho: bool) -> StepGraph {
     let (d, f, vocab) = (cfg.dim, cfg.fibers, crate::vocab());
     let (n, half, refl) = (d / f, d / 2, cfg.reflections());
     let mut g = TensorGraph::new();
-    let token = g.input(&[1]);
+    let tokens = g.input(&[b, t]);
+    let ctl = g.input(&[b]);
     let emb = g.input(&[vocab, d]);
     let mut params = vec![emb];
     let mut derived = Vec::new();
     let mut state = Vec::new();
     let mut bars = Vec::new();
-    let e = g.gather(emb, 0, token, false).unwrap();
-    let mut h = g.reshape(e, &[1, 1, d]).unwrap();
+    let mut h = g.gather(emb, 0, tokens, false).unwrap();
     for _ in 0..cfg.layers {
         let mut shapes: Vec<Vec<usize>> = vec![
             vec![d, d],
@@ -536,9 +624,14 @@ fn step_graph(cfg: &Cfg, window: usize, ortho: bool) -> StepGraph {
         shapes.extend(spin_extras(&opts, d, f, 1, refl).into_iter().map(|(s, _)| s));
         let w: Vec<TensorId> = shapes.iter().map(|s| g.input(s)).collect();
         let der = [g.input(&[f, n, n]), g.input(&[f]), g.input(&[f]), g.input(&[d, d])];
-        h = step_block(&mut g, h, f, window, &opts, &w, der, ortho, &mut state, &mut bars);
+        h = step_block(&mut g, h, ctl, f, window, &opts, &w, der, ortho, &mut state, &mut bars);
         params.extend(w);
         derived.push(der);
+    }
+    // only the last position is read out
+    if t > 1 {
+        h = ein(&mut g, &[b, 1, d], &[], &[(h, &[D(0), C(t as i64 - 1), D(2)])], |a| a[0]);
+        bars.push(h);
     }
     if final_norm() {
         let wn = g.input(&[d]);
@@ -551,24 +644,35 @@ fn step_graph(cfg: &Cfg, window: usize, ortho: bool) -> StepGraph {
     params.extend([w_head, b_head]);
     let logits = linear_nt(&mut g, h, w_head);
     let logits = add_bias(&mut g, logits, b_head);
-    let logits = g.reshape(logits, &[vocab]).unwrap();
-    StepGraph { graph: g, token, params, derived, logits, state, bars }
+    let logits = g.reshape(logits, &[b, vocab]).unwrap();
+    StepGraph { graph: g, tokens, ctl, params, derived, logits, state, bars }
 }
 
-/// The compiled step program and its state.
-struct Stepper {
+/// What one stream carries between runs, per state tensor: any step
+/// program of the same model and window takes it, whatever its lanes and chunk.
+#[derive(Clone)]
+struct LaneState(Vec<Vec<f32>>);
+
+/// A compiled step program: `b` lanes (streams), `t` tokens per run.
+struct Lanes {
     prog: Program,
-    token: TensorId,
+    b: usize,
+    t: usize,
+    vocab: usize,
+    tokens: TensorId,
+    ctl: TensorId,
     logits: TensorId,
-    /// `(state in, state out)` buffers, exchanged after every byte.
+    /// `(state in, state out)` buffers, exchanged after every run.
     swaps: Vec<(TensorId, TensorId)>,
-    start: Vec<Vec<f32>>,
+    /// Per state tensor: values per lane.
+    lane: Vec<usize>,
+    start: LaneState,
     capture: bool,
 }
 
-impl Stepper {
-    fn new(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], window: usize) -> Self {
-        let sg = step_graph(cfg, window, env_or("GEN_ORTHO", 1) == 1);
+impl Lanes {
+    fn new(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], window: usize, b: usize, t: usize) -> Self {
+        let sg = step_graph(cfg, window, b, t, env_or("GEN_ORTHO", 1) == 1);
         assert_eq!(sg.params.len(), params.len(), "parameter count");
         let mut set: Vec<(TensorId, Vec<f64>)> = sg.params.iter().copied().zip(params.iter().cloned()).collect();
         let n = cfg.dim / cfg.fibers;
@@ -579,36 +683,85 @@ impl Stepper {
             set.extend(der.iter().copied().zip([ninv, beta, cfac, mix]));
             at += w.len();
         }
-        set.extend(sg.state.iter().map(|(i, _, v)| (*i, v.clone())));
+        // every lane starts empty: the rows in front of the carried part are never read
+        for s in &sg.state {
+            let mut lane = vec![*s.start.last().unwrap_or(&0.0); s.lane - s.start.len()];
+            lane.extend(&s.start);
+            set.push((s.input, lane.repeat(b)));
+        }
         let inputs = inputs_of(&sg.graph, &set);
         drop(set);
         let mut outs = vec![sg.logits];
-        outs.extend(sg.state.iter().map(|s| s.1));
+        outs.extend(sg.state.iter().map(|s| s.output));
         let (prog, couts) = compile(rt, &sg.graph, &outs, &sg.bars, &inputs);
         let input = |t: TensorId| prog.input(input_index(&sg.graph, t));
-        let swaps = sg.state.iter().zip(&couts[1..]).map(|(s, o)| (input(s.0), *o)).collect();
-        let start = sg.state.iter().map(|s| s.2.iter().map(|&v| v as f32).collect()).collect();
-        let token = input(sg.token);
+        let swaps = sg.state.iter().zip(&couts[1..]).map(|(s, o)| (input(s.input), *o)).collect();
+        let start = LaneState(sg.state.iter().map(|s| s.start.iter().map(|&v| v as f32).collect()).collect());
+        let (tokens, ctl) = (input(sg.tokens), input(sg.ctl));
         Self {
             prog,
-            token,
+            b,
+            t,
+            vocab: crate::vocab(),
+            tokens,
+            ctl,
             logits: couts[0],
             swaps,
+            lane: sg.state.iter().map(|s| s.lane).collect(),
             start,
             capture: env_or("GEN_GRAPH", 1) == 1,
         }
     }
 
-    /// Back to the state before the first byte.
-    fn reset(&self, rt: &Runtime) {
-        for ((inp, _), v) in self.swaps.iter().zip(&self.start) {
-            self.prog.write(rt, *inp, v);
+    /// Where lane `lane`'s carried part of state tensor `i` sits in its buffer.
+    fn carried(&self, lane: usize, i: usize, len: usize) -> std::ops::Range<usize> {
+        let end = (lane + 1) * self.lane[i];
+        end - len..end
+    }
+
+    /// Copy a lane's state out.
+    fn save(&self, rt: &Runtime, lane: usize) -> LaneState {
+        let one = |(i, ((inp, _), s)): (usize, (&(TensorId, TensorId), &Vec<f32>))| {
+            if s.is_empty() {
+                return Vec::new();
+            }
+            self.prog.read_words(rt, *inp, self.carried(lane, i, s.len()))
+        };
+        LaneState(self.swaps.iter().zip(&self.start.0).enumerate().map(one).collect())
+    }
+
+    /// Copy a state into a lane: the stream goes on from it.
+    fn restore(&self, rt: &Runtime, lane: usize, state: &LaneState) {
+        for (i, ((inp, _), s)) in self.swaps.iter().zip(&state.0).enumerate() {
+            assert_eq!(s.len(), self.start.0[i].len(), "state of another model or window");
+            if !s.is_empty() {
+                self.prog.write_words(rt, *inp, self.carried(lane, i, s.len()).start, s);
+            }
         }
     }
 
-    /// Feed one token: the logits of the one after it.
-    fn step(&mut self, rt: &Runtime, id: usize) -> Vec<f32> {
-        self.prog.write(rt, self.token, &[id as f32]);
+    /// A lane back to the state before the first token.
+    fn reset(&self, rt: &Runtime, lane: usize) {
+        self.restore(rt, lane, &self.start);
+    }
+
+    /// One run: each lane with work takes its `t` tokens, the others keep
+    /// their state. Logits `[b][vocab]` after each lane's last token (rows
+    /// of lanes without work mean nothing).
+    fn run(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) -> Vec<f32> {
+        assert_eq!(work.len(), self.b, "one entry per lane");
+        let mut toks = vec![0.0f32; self.b * self.t];
+        let mut ctl = vec![0.0f32; self.b];
+        for (lane, ids) in work.iter().enumerate() {
+            let Some(ids) = ids else { continue };
+            assert_eq!(ids.len(), self.t, "tokens per run");
+            ctl[lane] = 1.0;
+            for (slot, id) in toks[lane * self.t..].iter_mut().zip(*ids) {
+                *slot = *id as f32;
+            }
+        }
+        self.prog.write(rt, self.tokens, &toks);
+        self.prog.write(rt, self.ctl, &ctl);
         if self.capture && !self.prog.has_graph() {
             self.prog.capture(rt);
         }
@@ -619,6 +772,39 @@ impl Stepper {
         }
         logits
     }
+
+    /// [`run`](Self::run) for one lane of a `t = 1` program: its logits.
+    fn step(&mut self, rt: &Runtime, lane: usize, id: usize) -> Vec<f32> {
+        let mut work: Vec<Option<&[usize]>> = vec![None; self.b];
+        let ids = [id];
+        work[lane] = Some(&ids);
+        let all = self.run(rt, &work);
+        all[lane * self.vocab..(lane + 1) * self.vocab].to_vec()
+    }
+}
+
+/// The state and next logits after `ids` from an empty stream: whole chunks
+/// through the prefill program, the rest one token at a time in lane 0 of
+/// `decode` (left holding the state).
+fn prefill(rt: &Runtime, chunked: Option<&mut Lanes>, decode: &mut Lanes, ids: &[usize]) -> (LaneState, Vec<f32>) {
+    let mut logits = Vec::new();
+    let mut done = 0;
+    decode.reset(rt, 0);
+    if let Some(pre) = chunked {
+        pre.reset(rt, 0);
+        for chunk in ids.chunks_exact(pre.t) {
+            logits = pre.run(rt, &[Some(chunk)]);
+            done += chunk.len();
+        }
+        if done > 0 {
+            decode.restore(rt, 0, &pre.save(rt, 0));
+        }
+    }
+    for &id in &ids[done..] {
+        logits = decode.step(rt, 0, id);
+    }
+    logits.truncate(decode.vocab);
+    (decode.save(rt, 0), logits)
 }
 
 /// The reference: the forward program of `ctx` positions.
@@ -931,46 +1117,155 @@ fn load(cfg: &Cfg) -> Vec<Vec<f64>> {
     init.iter().map(|v| vals.by_ref().take(v.len()).collect()).collect()
 }
 
-/// `check`: both programs on the same positions.
+/// Worst difference of the next-token probabilities of one position, and of its logits.
+fn row_diff(got: &[f32], want: &[f32]) -> (f64, f64) {
+    let (pg, pw) = (softmax(got), softmax(want));
+    let dp = pg.iter().zip(&pw).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+    let dl = got.iter().zip(want).map(|(a, b)| (a - b).abs() as f64).fold(0.0, f64::max);
+    (dp, dl)
+}
+
+/// `check`: the step programs against the forward program on the same
+/// positions, one text per lane (`GEN_LANES`, default 1):
+/// - lanes: every lane but the last starts 3 runs after the one before and
+///   sits out every fifth run; the last stays idle until the others are done,
+///   then runs alone;
+/// - save and restore: a lane's state after half its text, copied into the
+///   last lane and back into itself after it moved on; both finish the text;
+/// - prefill (`GEN_CHUNK = t > 1`): three quarters of a text in chunks of `t`
+///   (then single tokens), the rest one by one.
 fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: usize, window: usize) {
     let path = std::env::var("LM_CORPUS").unwrap_or_else(|_| "/mnt/data/scratch/text/enwik8/enwik8".into());
     let corpus = std::fs::read(&path).unwrap();
-    let at = corpus.len() * 9 / 10;
-    // more than enough bytes for ctx + 1 tokens
-    let text = encode(tok, &corpus[at..(at + 16 * (ctx + 1)).min(corpus.len())]);
-    let text = &text[..ctx + 1];
+    let lanes: usize = env_or("GEN_LANES", 1);
+    let chunk: usize = env_or("GEN_CHUNK", 1);
     let vocab = crate::vocab();
-    let want = {
+    // more than enough bytes for ctx + 1 tokens, a different place per lane
+    let span = 16 * (ctx + 1);
+    let texts: Vec<Vec<usize>> = (0..lanes)
+        .map(|j| {
+            let at = corpus.len() * 9 / 10 + j * span;
+            let mut ids = encode(tok, &corpus[at..(at + span).min(corpus.len())]);
+            ids.truncate(ctx + 1);
+            assert_eq!(ids.len(), ctx + 1, "corpus too short");
+            ids
+        })
+        .collect();
+    let want: Vec<Vec<f32>> = {
         let reference = Windowed::new(rt, cfg, params, ctx);
-        reference.all(rt, &text[..ctx])
+        texts.iter().map(|t| reference.all(rt, &t[..ctx])).collect()
     };
-    let mut stepper = Stepper::new(rt, cfg, params, window);
-    stepper.reset(rt);
-    let (mut worst_p, mut worst_l, mut worst_at) = (0.0f64, 0.0f64, 0);
-    let (mut nll_ref, mut nll_step) = (0.0f64, 0.0f64);
-    for t in 0..ctx {
-        let got = stepper.step(rt, text[t]);
-        let row = &want[t * vocab..(t + 1) * vocab];
-        let (pg, pw) = (softmax(&got), softmax(row));
-        let dp = pg.iter().zip(&pw).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        let dl = got.iter().zip(row).map(|(a, b)| (a - b).abs() as f64).fold(0.0, f64::max);
-        if dp > worst_p {
-            (worst_p, worst_at) = (dp, t);
-        }
-        worst_l = worst_l.max(dl);
-        nll_step -= pg[text[t + 1]].ln();
-        nll_ref -= pw[text[t + 1]].ln();
-    }
-    let bits = |v: f64| v / ctx as f64 / std::f64::consts::LN_2;
-    let unit = if tok.is_some() { "token" } else { "byte" };
-    println!(
-        "check: {ctx} positions, vocab {vocab}, step window {window}: worst |Δp| {worst_p:.3e} (position {worst_at}), worst |Δlogit| {worst_l:.3e}; bits per {unit} window {:.4}, step {:.4}",
-        bits(nll_ref),
-        bits(nll_step)
-    );
+    let row = |j: usize, t: usize| &want[j][t * vocab..(t + 1) * vocab];
     let tol: f64 = env_or("GEN_TOL", 5e-5);
-    assert!(worst_p <= tol, "step and window programs disagree: {worst_p:.3e} > {tol:.1e}");
-    println!("check: ok (tolerance {tol:.1e})");
+    let unit = if tok.is_some() { "token" } else { "byte" };
+    let bits = |v: f64| v / ctx as f64 / std::f64::consts::LN_2;
+    let mut worst_all = 0.0f64;
+
+    let mut decode = Lanes::new(rt, cfg, params, window, lanes, 1);
+    for j in 0..lanes {
+        decode.reset(rt, j);
+    }
+    let mut fed = vec![0usize; lanes];
+    let mut worst = vec![(0.0f64, 0.0f64); lanes];
+    let (mut nll_ref, mut nll_step) = (vec![0.0f64; lanes], vec![0.0f64; lanes]);
+    let (mut runs, mut lane_steps) = (0usize, 0usize);
+    while fed.iter().any(|&n| n < ctx) {
+        let others_done = fed[..lanes - 1].iter().all(|&n| n == ctx);
+        let active = |j: usize| {
+            fed[j] < ctx
+                && if lanes == 1 {
+                    true
+                } else if j == lanes - 1 {
+                    others_done
+                } else {
+                    runs >= 3 * j && (runs + j) % 5 != 4
+                }
+        };
+        let work: Vec<Option<&[usize]>> =
+            (0..lanes).map(|j| active(j).then(|| &texts[j][fed[j]..fed[j] + 1])).collect();
+        let stepping: Vec<usize> = (0..lanes).filter(|&j| work[j].is_some()).collect();
+        let logits = decode.run(rt, &work);
+        runs += 1;
+        for j in stepping {
+            let got = &logits[j * vocab..(j + 1) * vocab];
+            let (dp, dl) = row_diff(got, row(j, fed[j]));
+            worst[j] = (worst[j].0.max(dp), worst[j].1.max(dl));
+            let next = texts[j][fed[j] + 1];
+            nll_step[j] -= softmax(got)[next].ln();
+            nll_ref[j] -= softmax(row(j, fed[j]))[next].ln();
+            fed[j] += 1;
+            lane_steps += 1;
+        }
+    }
+    for j in 0..lanes {
+        println!(
+            "check lane {j}: {ctx} positions, vocab {vocab}, step window {window}: worst |Δp| {:.3e}, worst |Δlogit| {:.3e}; bits per {unit} window {:.4}, step {:.4}",
+            worst[j].0,
+            worst[j].1,
+            bits(nll_ref[j]),
+            bits(nll_step[j])
+        );
+        worst_all = worst_all.max(worst[j].0);
+    }
+    println!("check lanes: {lanes} lanes, {runs} runs, {lane_steps} lane steps");
+
+    // save and restore
+    let (half, spare) = (ctx / 2, lanes - 1);
+    decode.reset(rt, 0);
+    for t in 0..half {
+        decode.step(rt, 0, texts[0][t]);
+    }
+    let saved = decode.save(rt, 0);
+    for t in half..(half + 3).min(ctx) {
+        decode.step(rt, 0, texts[0][t]);
+    }
+    decode.restore(rt, 0, &saved);
+    decode.restore(rt, spare, &saved);
+    let mut worst_sr = 0.0f64;
+    for t in half..ctx {
+        let mut work: Vec<Option<&[usize]>> = vec![None; lanes];
+        work[0] = Some(&texts[0][t..t + 1]);
+        work[spare] = Some(&texts[0][t..t + 1]);
+        let logits = decode.run(rt, &work);
+        for j in [0, spare] {
+            worst_sr = worst_sr.max(row_diff(&logits[j * vocab..(j + 1) * vocab], row(0, t)).0);
+        }
+    }
+    println!(
+        "check save/restore: state of lane 0 after {half} positions into lanes 0 and {spare}, {} more positions each: worst |Δp| {worst_sr:.3e}",
+        ctx - half
+    );
+    worst_all = worst_all.max(worst_sr);
+
+    // prefill
+    if chunk > 1 {
+        let mut pre = Lanes::new(rt, cfg, params, window, 1, chunk);
+        let prompt = ctx * 3 / 4;
+        let mut worst_pre = 0.0f64;
+        // chunk ends against the forward program
+        pre.reset(rt, 0);
+        for (i, ids) in texts[0][..prompt].chunks_exact(chunk).enumerate() {
+            let got = pre.run(rt, &[Some(ids)]);
+            worst_pre = worst_pre.max(row_diff(&got, row(0, (i + 1) * chunk - 1)).0);
+        }
+        // the whole prompt, then on one by one
+        let (state, logits) = prefill(rt, Some(&mut pre), &mut decode, &texts[0][..prompt]);
+        worst_pre = worst_pre.max(row_diff(&logits, row(0, prompt - 1)).0);
+        decode.restore(rt, spare, &state);
+        for t in prompt..ctx {
+            let got = decode.step(rt, spare, texts[0][t]);
+            worst_pre = worst_pre.max(row_diff(&got, row(0, t)).0);
+        }
+        println!(
+            "check prefill: {prompt} positions as {} chunks of {chunk} and {} single, then {} one by one in lane {spare}: worst |Δp| {worst_pre:.3e}",
+            prompt / chunk,
+            prompt % chunk,
+            ctx - prompt
+        );
+        worst_all = worst_all.max(worst_pre);
+    }
+    assert!(worst_all <= tol, "step and window programs disagree: {worst_all:.3e} > {tol:.1e}");
+    println!("check: ok (worst |Δp| {worst_all:.3e}, tolerance {tol:.1e})");
 }
 
 pub fn run(cfg: &Cfg) {
@@ -1003,56 +1298,86 @@ pub fn run(cfg: &Cfg) {
         Ok(p) => std::fs::read(p).unwrap(),
         Err(_) => std::env::var("GEN_PROMPT").unwrap_or_else(|_| "\n== History ==\n".into()).into_bytes(),
     };
-    let mut ids = encode(tok, &prompt);
-    assert!(!ids.is_empty(), "gen: empty prompt");
+    let prompt_ids = encode(tok, &prompt);
+    assert!(!prompt_ids.is_empty(), "gen: empty prompt");
     let count: usize = env_or("GEN_BYTES", 400);
     let temp: f64 = env_or("GEN_TEMP", 0.8);
     let topk: usize = env_or("GEN_TOPK", 0);
     let seed: u64 = env_or("GEN_SEED", 1);
     // sampling ends at the end-of-text token
     let stop = tok.filter(|_| env_or("GEN_STOP", 1) == 1).map(|t| t.eot);
-    let mut rng = Rng::new(seed);
-    let prompt_len = ids.len();
     let unit = if tok.is_some() { "token" } else { "byte" };
-    // seconds since the first sampled position at the end of each quarter
-    let mut marks: Vec<f64> = Vec::new();
-    let mut step = (mode == "step").then(|| Stepper::new(&rt, cfg, &params, window));
+    // `GEN_LANES = b`: b streams from the same prompt (seeds `GEN_SEED + lane`)
+    // in one step program; lane 0 is the one printed. `GEN_CHUNK = t`: the
+    // prompt goes in t tokens per run.
+    let lanes: usize = if mode == "step" { env_or("GEN_LANES", 1) } else { 1 };
+    let chunk: usize = env_or("GEN_CHUNK", 1);
+    let mut step = (mode == "step").then(|| Lanes::new(&rt, cfg, &params, window, lanes, 1));
+    let mut pre = (mode == "step" && chunk > 1).then(|| Lanes::new(&rt, cfg, &params, window, 1, chunk));
     let reference = (mode == "window").then(|| Windowed::new(&rt, cfg, &params, ctx));
-    assert!(step.is_some() || reference.is_some(), "GEN_MODE={mode}: step, window, check or tokcheck");
+    assert!(step.is_some() || reference.is_some(), "GEN_MODE={mode}: step, window, check, tokcheck or sidecar");
     drop(params);
-    println!("--- prompt ({prompt_len} {unit}s), then up to {count} sampled (temp {temp}, top-k {topk}, seed {seed}) ---");
+    println!(
+        "--- prompt ({} {unit}s), then up to {count} sampled (temp {temp}, top-k {topk}, seed {seed}) ---",
+        prompt_ids.len()
+    );
     let mut out = std::io::stdout().lock();
-    let mut text: Vec<u8> = ids.iter().flat_map(|&id| decode(tok, id).iter().copied()).collect();
+    let mut text: Vec<u8> = prompt_ids.iter().flat_map(|&id| decode(tok, id).iter().copied()).collect();
     out.write_all(&text).unwrap();
     out.flush().unwrap();
+    let vocab = crate::vocab();
+    let mut rngs: Vec<Rng> = (0..lanes).map(|j| Rng::new(seed + j as u64)).collect();
+    // lane 0's ids (the window program reads them back) and each lane's next logits
+    let mut ids = prompt_ids.clone();
+    let mut logits: Vec<Vec<f32>> = vec![Vec::new(); lanes];
     let t0 = Instant::now();
-    let mut logits = Vec::new();
     if let Some(s) = step.as_mut() {
-        s.reset(&rt);
-        for &id in &ids {
-            logits = s.step(&rt, id);
+        let (state, first) = prefill(&rt, pre.as_mut(), s, &prompt_ids);
+        for (j, l) in logits.iter_mut().enumerate() {
+            s.restore(&rt, j, &state);
+            *l = first.clone();
         }
     }
     let prompt_seconds = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
-    let mut made = 0;
-    while made < count {
+    // seconds since the first sampled position at the end of each quarter
+    let mut marks: Vec<f64> = Vec::new();
+    let mut live = vec![true; lanes];
+    let (mut made, mut total) = (0, 0);
+    while made < count && live.iter().any(|&l| l) {
         if let Some(r) = reference.as_ref() {
-            logits = r.next(&rt, &ids);
+            logits[0] = r.next(&rt, &ids);
         }
-        let id = sample(&logits, temp, topk, &mut rng);
-        if Some(id) == stop {
-            break;
+        let mut picked: Vec<Option<[usize; 1]>> = vec![None; lanes];
+        for j in 0..lanes {
+            if !live[j] {
+                continue;
+            }
+            let id = sample(&logits[j], temp, topk, &mut rngs[j]);
+            if Some(id) == stop {
+                live[j] = false;
+                continue;
+            }
+            picked[j] = Some([id]);
+            total += 1;
         }
-        ids.push(id);
+        if let Some([id]) = picked[0] {
+            // the text as it is produced
+            ids.push(id);
+            let piece = decode(tok, id);
+            out.write_all(piece).unwrap();
+            out.flush().unwrap();
+            text.extend_from_slice(piece);
+        }
         made += 1;
-        // the text as it is produced
-        let piece = decode(tok, id);
-        out.write_all(piece).unwrap();
-        out.flush().unwrap();
-        text.extend_from_slice(piece);
         if let Some(s) = step.as_mut() {
-            logits = s.step(&rt, id);
+            let work: Vec<Option<&[usize]>> = picked.iter().map(|p| p.as_ref().map(|a| a.as_slice())).collect();
+            if work.iter().any(|w| w.is_some()) {
+                let all = s.run(&rt, &work);
+                for (j, l) in logits.iter_mut().enumerate() {
+                    *l = all[j * vocab..(j + 1) * vocab].to_vec();
+                }
+            }
         }
         if made % (count / 4).max(1) == 0 {
             marks.push(t0.elapsed().as_secs_f64());
@@ -1066,20 +1391,25 @@ pub fn run(cfg: &Cfg) {
     if let Some(s) = step.as_ref().filter(|_| top > 0) {
         let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
         let mut times: Vec<(f64, usize)> = s.prog.order().iter().map(|&i| (s.prog.time_kernel(&rt, i, 4), i)).collect();
-        let total: f64 = times.iter().map(|t| t.0).sum();
+        let sum: f64 = times.iter().map(|t| t.0).sum();
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
-        println!("profile: {} kernels, {total:.3} ms summed", times.len());
+        println!("profile: {} kernels, {sum:.3} ms summed", times.len());
         for (ms, i) in times.iter().take(top) {
             println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
         }
     }
-    let what = if mode == "step" { format!("window {window}") } else { format!("ctx {ctx}") };
-    let ended = if made < count { ", ended at end-of-text" } else { "" };
-    let sampled_bytes = text.len() - prompt.len().min(text.len());
+    let what = if mode == "step" {
+        format!("window {window}, {lanes} lanes, prompt in chunks of {chunk}")
+    } else {
+        format!("ctx {ctx}")
+    };
+    let ended = if live.iter().any(|&l| !l) { ", lanes ended at end-of-text" } else { "" };
     println!(
-        "gen {mode} ({what}): {made} {unit}s ({sampled_bytes} bytes of text) in {seconds:.2}s: {:.1} {unit}s/s, {:.2} ms/{unit} (prompt: {prompt_seconds:.2}s){ended}",
-        made as f64 / seconds,
-        1e3 * seconds / made.max(1) as f64
+        "gen {mode} ({what}): {made} runs, {total} {unit}s over all lanes in {seconds:.2}s: {:.1} {unit}s/s in all, {:.1} per lane, {:.2} ms/run (prompt of {} {unit}s: {prompt_seconds:.2}s){ended}",
+        total as f64 / seconds,
+        total as f64 / seconds / lanes as f64,
+        1e3 * seconds / made.max(1) as f64,
+        prompt_ids.len()
     );
     let per = (count / 4).max(1) as f64;
     let quarters: Vec<String> = marks
@@ -1090,7 +1420,7 @@ pub fn run(cfg: &Cfg) {
             Some(format!("{ms:.2}"))
         })
         .collect();
-    println!("ms/{unit} by quarter: {}", quarters.join(" "));
+    println!("ms/run by quarter: {}", quarters.join(" "));
     if let Ok(path) = std::env::var("GEN_OUT") {
         std::fs::write(&path, &text).unwrap();
         println!("wrote {path}");
