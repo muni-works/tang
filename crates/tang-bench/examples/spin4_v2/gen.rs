@@ -28,6 +28,14 @@
 //! end-of-text token (`GEN_STOP=0`: goes on). Without `LM_LOAD` the weights
 //! are the initial ones (a smoke test).
 //!
+//! - `sidecar`: write the settings file of `LM_LOAD` from the current
+//!   `LM_*` variables (a checkpoint saved before there were such files).
+//!
+//! A checkpoint `<path>` has its settings in `<path>.json`: the `LM_*`
+//! variables that decide the graph and the layout of the weights, written by
+//! `LM_SAVE`. Every run with `LM_LOAD` (or `LM_INIT`) takes from it what the
+//! environment does not set, so `LM_LOAD=<path> spin4_v2 gen` is enough.
+//!
 //! `GEN_PROMPT` (or `GEN_PROMPT_FILE`), `GEN_BYTES` (400 positions to
 //! sample), `GEN_TEMP` (0.8; 0 = greedy), `GEN_TOPK` (0 = all), `GEN_SEED`
 //! (1), `GEN_OUT=path` (raw bytes, prompt included), `GEN_GRAPH=0` (no CUDA
@@ -48,6 +56,74 @@ use super::*;
 use crate::{compile, env_or, inputs_of, weights_of, Cfg};
 use tang_gpu::program::{Program, Runtime};
 use tang_train::Rng;
+
+// ─── settings file of a checkpoint ──────────────────────────────────────────
+
+/// The `LM_*` variables that decide the graph and the layout of the weights
+/// (not how it is computed or trained). The first nine are always written,
+/// with their defaults when unset; the others when set.
+const SETTINGS: &[&str] = &[
+    "LM_MODEL", "LM_DIM", "LM_LAYERS", "LM_FIBERS", "LM_PASSES", "LM_NS", "LM_VOCAB", "LM_REFL", "LM_CTX",
+    "LM_FF", "LM_FF_HIDDEN", "LM_DECAY", "LM_ROUTE", "LM_WINDOW", "LM_BANDED", "LM_VMAP", "LM_AHEADS",
+    "LM_UNTIE", "LM_BORN", "LM_NOGATE", "LM_CONNF", "LM_OMAP", "LM_ANC", "LM_FMEM", "LM_FLAT", "LM_RFRAME",
+    "LM_QK", "LM_HYBRID", "LM_HEADS", "LM_FINAL_NORM", "LM_ROPE_BASE", "LM_ROPE_DECAY", "LM_ANCHOR",
+    "LM_FRAME_ROPE", "LM_CORE", "LM_LOOP", "LM_LOOP_RAND", "LM_LOOP_E0", "LM_SETTLE_AT", "LM_SETTLE_HEADS",
+    "LM_SETTLE_DK", "LM_SETTLE_RMIN", "LM_SETTLE_RMAX", "LM_SETTLE_TAU", "LM_SETTLE_BS", "LM_SETTLE_BETA",
+    "LM_TOK_JSON",
+];
+
+/// Write `<weights>.json` for weights of `count` values saved under the
+/// current settings.
+pub fn write_settings(cfg: &Cfg, weights: &str, count: usize) {
+    let basics = [
+        cfg.model.clone(),
+        cfg.dim.to_string(),
+        cfg.layers.to_string(),
+        cfg.fibers.to_string(),
+        cfg.passes.to_string(),
+        cfg.ns.to_string(),
+        crate::vocab().to_string(),
+        cfg.reflections().to_string(),
+        env_or("LM_CTX", 64usize).to_string(),
+    ];
+    let mut settings = serde_json::Map::new();
+    for (i, key) in SETTINGS.iter().enumerate() {
+        let value = std::env::var(key).ok().or_else(|| basics.get(i).cloned());
+        if let Some(v) = value {
+            settings.insert(key.to_string(), serde_json::Value::String(v));
+        }
+    }
+    let doc = serde_json::json!({ "format": "spin4_v2 settings 1", "params": count, "settings": settings });
+    let path = format!("{weights}.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap() + "\n").unwrap();
+    println!("settings: wrote {path}");
+}
+
+/// Before anything reads the settings: those of the checkpoint named by
+/// `LM_LOAD` (or `LM_INIT`), where the environment does not set them.
+pub fn apply_settings() {
+    let Ok(weights) = std::env::var("LM_LOAD").or_else(|_| std::env::var("LM_INIT")) else { return };
+    let path = format!("{weights}.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let settings = doc["settings"].as_object().unwrap_or_else(|| panic!("{path}: no settings"));
+    let (mut taken, mut kept) = (Vec::new(), Vec::new());
+    for (key, value) in settings {
+        let value = value.as_str().unwrap_or_else(|| panic!("{path}: {key} is not a string"));
+        match std::env::var(key) {
+            Ok(mine) if mine != value => kept.push(format!("{key}={mine} (file: {value})")),
+            Ok(_) => {}
+            Err(_) => {
+                std::env::set_var(key, value);
+                taken.push(format!("{key}={value}"));
+            }
+        }
+    }
+    println!("settings from {path}: {}", taken.join(" "));
+    if !kept.is_empty() {
+        println!("settings kept from the environment: {}", kept.join(" "));
+    }
+}
 
 /// `(N⁻¹ [f, n, n], β [f], c [f], mixer [d, d])` of one block, as
 /// `spin_block`'s `derive` computes them in the graph (same Newton–Schulz
@@ -904,6 +980,13 @@ pub fn run(cfg: &Cfg) {
         0 => env_or("GEN_WINDOW", ctx),
         w => w,
     };
+    if mode == "sidecar" {
+        let path = std::env::var("LM_LOAD").expect("sidecar: LM_LOAD=<weights>");
+        let count: usize = cfg.init().iter().map(|p| p.len()).sum();
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(len, 4 * count, "{path}: not the weights of this LM_* configuration");
+        return write_settings(cfg, &path, count);
+    }
     let tok = tokenizer();
     let tok = tok.as_ref();
     if mode == "tokcheck" {

@@ -1386,7 +1386,8 @@ fn train(cfg: &Cfg) {
     if let Ok(p) = std::env::var("LM_SAVE") {
         // weights as little-endian f32, in `cfg.init()` order
         let bytes: Vec<u8> = params.iter().flatten().flat_map(|v| (*v as f32).to_le_bytes()).collect();
-        std::fs::write(p, bytes).unwrap();
+        std::fs::write(&p, bytes).unwrap();
+        ir::generate::write_settings(cfg, &p, n_params);
     }
     let mut cols = vec![("train_seconds".to_string(), train_seconds)];
     cols.push(("steps_per_second".into(), rate));
@@ -1654,6 +1655,8 @@ fn memcheck() {
 }
 
 fn main() {
+    // a checkpoint's settings file fills in the `LM_*` variables not set
+    ir::generate::apply_settings();
     let cfg = Cfg::from_env();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "ngram") {
