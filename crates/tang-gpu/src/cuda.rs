@@ -320,7 +320,7 @@ pub(crate) unsafe fn sgemm_batched(
     b: cudarc::driver::sys::CUdeviceptr,
     out: cudarc::driver::sys::CUdeviceptr,
 ) {
-    use cudarc::cublas::{result, sys};
+    use cudarc::cublas::sys;
     use cudarc::driver::DevicePtr;
     let [rows, cols, k, op_a, op_b, _, _, ld_a, ld_b, ld_o, nb] = call;
     let handle = blas_on(stream);

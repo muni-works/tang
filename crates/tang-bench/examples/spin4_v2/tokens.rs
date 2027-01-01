@@ -91,7 +91,7 @@ impl Tokens {
         Some(Self { train, val, len, drawn: Cell::new(0) })
     }
 
-    fn bytes(&self, targets: &[f32]) -> u64 {
+    pub fn bytes(&self, targets: &[f32]) -> u64 {
         targets.iter().map(|&t| self.len[t as usize] as u64).sum()
     }
 

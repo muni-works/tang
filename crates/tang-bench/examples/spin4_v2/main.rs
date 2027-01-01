@@ -8,6 +8,7 @@
 //! plus `LM_NS` (Newton–Schulz steps of the SpinBlock's `N⁻¹`, default 6).
 //! Writes `$LM_OUT/text_<tag>_<seed>.json` (default /tmp/opencode/threads3/text).
 //! `LM_TOKENS=<dir> LM_VOCAB=<n>`: token shards in place of bytes (tokens.rs).
+//! `LM_CHAT=<dir>` with them: the chat stage from `LM_INIT` (chat.rs).
 //!
 //! `cargo run --release -p tang-bench --features cuda --example spin_lm_gpu`
 //!
@@ -22,6 +23,7 @@ mod ir;
 mod ngram;
 mod tasks;
 mod tokens;
+mod chat;
 use ir::{input_index, lm_forward, lm_train, ns_residual, spin_extras, Arch, Init, LmDims, LmGraph, SpinOpts};
 use tang_compile::tensor::{numel, Op, TensorGraph, TensorId};
 use tang_gpu::program::{Program, Runtime};
@@ -1077,6 +1079,8 @@ fn train(cfg: &Cfg) {
         .unwrap_or_else(|_| "/mnt/data/scratch/text/enwik8/enwik8".into());
     // `LM_TOKENS=dir`: token shards in place of the bytes (tokens.rs)
     let toks = tokens::Tokens::from_env();
+    // `LM_CHAT=dir`: the chat stage, loss on the assistant's tokens (chat.rs)
+    let chat = chat::Chat::from_env(toks.as_ref());
     let corpus = if toks.is_some() { Vec::new() } else { std::fs::read(&path).unwrap() };
     // enwik8 standard split: 90M train, 5M validation, 5M test (bytes)
     let (a, b) = if corpus.len() == 100_000_000 {
@@ -1143,6 +1147,8 @@ fn train(cfg: &Cfg) {
         input(&prog, step.hyper),
     );
     let count = lm.pass_count.map(|t| input(&prog, t));
+    let mask_in = chat.as_ref().map(|_| input(&prog, lm.mask.unwrap()));
+    let mut mask = vec![0.0f32; batch * ctx];
     let settle_in = lm.settle_count.map(|t| input(&prog, t));
     // settle rounds come from their own generator: data order stays the same as every other model's
     let settle_c = ir::settle_cfg();
@@ -1197,9 +1203,14 @@ fn train(cfg: &Cfg) {
         let profiled = prof.is_some() && s >= prof_at && s < prof_at + prof_n;
         let tp = Instant::now();
         for b in 0..batch {
-            let (wx, wy) = match &toks {
-                Some(t) => t.window(&mut rng, ctx),
-                None => lm_window(train, &mut rng, ctx),
+            let (wx, wy) = match (&chat, &toks) {
+                (Some(c), Some(t)) => {
+                    let (wx, wy, wm) = c.window(t, &mut rng, ctx);
+                    mask[b * ctx..(b + 1) * ctx].copy_from_slice(&wm);
+                    (wx, wy)
+                }
+                (_, Some(t)) => t.window(&mut rng, ctx),
+                _ => lm_window(train, &mut rng, ctx),
             };
             // the CPU run draws one number per sample (its pass count, if random)
             let r = rng.next_u64() >> 33;
@@ -1217,6 +1228,9 @@ fn train(cfg: &Cfg) {
         let tp = Instant::now();
         prog.write(&rt, tok, &x);
         prog.write(&rt, tgt, &y);
+        if let Some(m) = mask_in {
+            prog.write(&rt, m, &mask);
+        }
         if let Some(count) = count {
             prog.write(&rt, count, &stop);
         }
@@ -1287,7 +1301,10 @@ fn train(cfg: &Cfg) {
                 p.write(&prog);
             }
         }
-        if let Some(t) = toks.as_ref().filter(|_| (s + 1) % log == 0) {
+        if let Some(c) = chat.as_ref().filter(|_| (s + 1) % log == 0) {
+            c.log(s + 1, running * (batch * ctx) as f64, log * batch, ctx, t0.elapsed().as_secs_f64());
+            running = 0.0;
+        } else if let Some(t) = toks.as_ref().filter(|_| (s + 1) % log == 0) {
             t.log(s + 1, running / log as f64, log * batch * ctx, t0.elapsed().as_secs_f64());
             running = 0.0;
         } else if (s + 1) % log == 0 {
@@ -1405,9 +1422,10 @@ fn train(cfg: &Cfg) {
     let t_eval = Instant::now();
     let mut evals = Vec::new();
     let val_bytes: usize = env_or("LM_VAL_BYTES", 1_000_000);
-    match &toks {
-        Some(t) => evals.extend(t.score(&rt, cfg, &params, ctx)),
-        None => evals.extend(score_split(&rt, cfg, &params, "val", val, val_bytes, ctx)),
+    match (&chat, &toks) {
+        (Some(c), Some(t)) => evals.extend(c.score(&rt, cfg, &params, t, ctx)),
+        (_, Some(t)) => evals.extend(t.score(&rt, cfg, &params, ctx)),
+        _ => evals.extend(score_split(&rt, cfg, &params, "val", val, val_bytes, ctx)),
     }
     let test_bytes: usize = env_or("LM_TEST_BYTES", 0);
     if test_bytes > 0 && toks.is_none() {
