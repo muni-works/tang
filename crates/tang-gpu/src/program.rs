@@ -1184,6 +1184,20 @@ impl Program {
                 let now = Self::cuda_layout_key(slots, host);
                 self.graph_cache.retain(|(l, _)| *l != now);
             }
+            // cuBLAS kernels: handle and pointer tables exist before the capture
+            if let Storage::Cuda { slots, host, .. } = &self.storage {
+                use cudarc::driver::DevicePtr;
+                let at = |s: usize| match &host[s] {
+                    Some(h) => h.dev,
+                    None => slots[s].device_ptr(&d.stream).0,
+                };
+                for &i in &self.order {
+                    let (k, args) = (&self.program.kernels[i], &self.args[i]);
+                    if k.source.starts_with("// cublas-gemm") {
+                        crate::cuda::blas_prepare(&d.stream, &k.source, &|r| at(args[r]), at(args[args.len() - 1]));
+                    }
+                }
+            }
             d.sync();
             d.stream
                 .begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)

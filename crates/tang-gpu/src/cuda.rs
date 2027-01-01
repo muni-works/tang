@@ -325,15 +325,10 @@ pub(crate) unsafe fn sgemm_batched(
     let (one, zero) = (1.0f32, 0.0f32);
     result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
     let key = (source.as_ptr() as usize, source.len(), a, b, out);
+    batched_tables(stream, source, nb, offs, a, b, out);
     TABLES.with(|t| {
-        let mut t = t.borrow_mut();
-        let tables = t.entry(key).or_insert_with(|| {
-            let table = |base: u64, which: usize| {
-                let ptrs: Vec<u64> = (0..nb).map(|e| base + 4 * offs[3 * e + which] as u64).collect();
-                stream.clone_htod(&ptrs).expect("pointer table")
-            };
-            [table(a, 0), table(b, 1), table(out, 2)]
-        });
+        let t = t.borrow();
+        let tables = &t[&key];
         let (pa, _ga) = tables[0].device_ptr(stream);
         let (pb, _gb) = tables[1].device_ptr(stream);
         let (po, _go) = tables[2].device_ptr(stream);
@@ -356,6 +351,46 @@ pub(crate) unsafe fn sgemm_batched(
         );
         assert_eq!(status, sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublas sgemmBatched");
     });
+}
+
+/// The pointer tables of a batched product over these buffers, made once.
+fn batched_tables(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    nb: usize,
+    offs: &[usize],
+    a: cudarc::driver::sys::CUdeviceptr,
+    b: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    let key = (source.as_ptr() as usize, source.len(), a, b, out);
+    TABLES.with(|t| {
+        t.borrow_mut().entry(key).or_insert_with(|| {
+            let table = |base: u64, which: usize| {
+                let ptrs: Vec<u64> = (0..nb).map(|e| base + 4 * offs[3 * e + which] as u64).collect();
+                stream.clone_htod(&ptrs).expect("pointer table")
+            };
+            [table(a, 0), table(b, 1), table(out, 2)]
+        });
+    });
+}
+
+/// What a cuBLAS kernel needs before it can run inside a stream capture:
+/// the handle, and for a batched product its pointer tables (an upload
+/// recorded in a graph would replay from freed host memory).
+pub(crate) fn blas_prepare(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    ptrs: &dyn Fn(usize) -> cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    if gemm_call(source).is_some() {
+        blas_handle(stream);
+    }
+    if let Some((call, offs)) = gemm_batched_call(source) {
+        blas_handle(stream);
+        batched_tables(stream, source, call[10], &offs, ptrs(call[5]), ptrs(call[6]), out);
+    }
 }
 
 /// The context's cuBLAS handle, made at the first product.
