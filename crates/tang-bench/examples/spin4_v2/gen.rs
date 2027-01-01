@@ -17,9 +17,21 @@
 //!   difference of the next-byte probabilities over all positions (fails
 //!   above `GEN_TOL`, default 5e-5).
 //!
-//! `GEN_PROMPT` (or `GEN_PROMPT_FILE`), `GEN_BYTES` (400), `GEN_TEMP` (0.8;
-//! 0 = greedy), `GEN_TOPK` (0 = all), `GEN_SEED` (1), `GEN_OUT=path` (raw
-//! bytes, prompt included), `GEN_GRAPH=0` (no CUDA graph replay),
+//! - `tokcheck`: the tokenizer against a shard (`GEN_SHARD=<file.u16>`):
+//!   its documents decoded and encoded again must give the same ids.
+//!
+//! A position is a byte, or a token with `LM_VOCAB=<n>` and the lmbpe
+//! tokenizer of the token runs (`LM_TOK_JSON`, or `tok32k_v1.json` in the
+//! `LM_TOKENS` directory: tokens.rs's settings). The prompt is encoded with
+//! it (special tokens by name, `<|endoftext|>`), the output is decoded and
+//! written to stdout as it is sampled, and sampling stops at the
+//! end-of-text token (`GEN_STOP=0`: goes on). Without `LM_LOAD` the weights
+//! are the initial ones (a smoke test).
+//!
+//! `GEN_PROMPT` (or `GEN_PROMPT_FILE`), `GEN_BYTES` (400 positions to
+//! sample), `GEN_TEMP` (0.8; 0 = greedy), `GEN_TOPK` (0 = all), `GEN_SEED`
+//! (1), `GEN_OUT=path` (raw bytes, prompt included), `GEN_GRAPH=0` (no CUDA
+//! graph replay),
 //! `GEN_ORTHO=0` (no re-orthonormalisation of the carried frames: one
 //! Newton step `F ← F·(3I − FᵀF)/2` per byte keeps rounding from adding up),
 //! `GEN_PROFILE=n` (the n slowest kernels of a step). The rate is printed
@@ -28,6 +40,8 @@
 //! The step program covers the spin stack as the checkpoints use it: one
 //! pass, single-head or routed attention, recency decay, additive
 //! feed-forward. Other variants are refused.
+use std::collections::{BinaryHeap, HashMap};
+use std::io::Write;
 use std::time::Instant;
 
 use super::*;
@@ -516,9 +530,9 @@ impl Stepper {
         }
     }
 
-    /// Feed one byte: the logits of the byte after it.
-    fn step(&mut self, rt: &Runtime, byte: u8) -> Vec<f32> {
-        self.prog.write(rt, self.token, &[byte as f32]);
+    /// Feed one token: the logits of the one after it.
+    fn step(&mut self, rt: &Runtime, id: usize) -> Vec<f32> {
+        self.prog.write(rt, self.token, &[id as f32]);
         if self.capture && !self.prog.has_graph() {
             self.prog.capture(rt);
         }
@@ -550,8 +564,8 @@ impl Windowed {
     }
 
     /// Logits `[ctx][vocab]` after every position of `text` (at most `ctx`
-    /// bytes; rows past its end are of the zero padding).
-    fn all(&self, rt: &Runtime, text: &[u8]) -> Vec<f32> {
+    /// tokens; rows past its end are of the zero padding).
+    fn all(&self, rt: &Runtime, text: &[usize]) -> Vec<f32> {
         let mut x = vec![0.0f32; self.ctx];
         for (slot, b) in x.iter_mut().zip(text) {
             *slot = *b as f32;
@@ -561,8 +575,8 @@ impl Windowed {
         self.prog.read(rt, self.logits)
     }
 
-    /// Logits of the byte after `text`, from its last `ctx` bytes.
-    fn next(&self, rt: &Runtime, text: &[u8]) -> Vec<f32> {
+    /// Logits of the token after `text`, from its last `ctx` tokens.
+    fn next(&self, rt: &Runtime, text: &[usize]) -> Vec<f32> {
         let tail = &text[text.len().saturating_sub(self.ctx)..];
         let all = self.all(rt, tail);
         all[(tail.len() - 1) * self.vocab..tail.len() * self.vocab].to_vec()
@@ -576,14 +590,14 @@ fn softmax(logits: &[f32]) -> Vec<f64> {
     e.iter().map(|v| v / s).collect()
 }
 
-/// A byte from `logits / temp` over its `topk` largest (0: all); `temp` 0: the largest.
-fn sample(logits: &[f32], temp: f64, topk: usize, rng: &mut Rng) -> u8 {
+/// An id from `logits / temp` over its `topk` largest (0: all); `temp` 0: the largest.
+fn sample(logits: &[f32], temp: f64, topk: usize, rng: &mut Rng) -> usize {
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
     if temp <= 0.0 {
-        return order[0] as u8;
+        return order.into_iter().max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap();
     }
-    if topk > 0 {
+    if topk > 0 && topk < order.len() {
+        order.select_nth_unstable_by(topk - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
         order.truncate(topk);
     }
     let scaled: Vec<f32> = order.iter().map(|&i| (logits[i] as f64 / temp) as f32).collect();
@@ -592,29 +606,263 @@ fn sample(logits: &[f32], temp: f64, topk: usize, rng: &mut Rng) -> u8 {
     for (i, pi) in order.iter().zip(&p) {
         x -= pi;
         if x < 0.0 {
-            return *i as u8;
+            return *i;
         }
     }
-    order[0] as u8
+    order[0]
 }
 
+// ─── text ↔ ids ─────────────────────────────────────────────────────────────
+
+/// The lmbpe tokenizer (byte-level BPE; mu0's `bpe.rs`, whose shards the
+/// token runs train on: same pre-tokenization and merge order).
+struct Tok {
+    /// id of each merged pair
+    ranks: HashMap<(u32, u32), u32>,
+    /// text of each id (a special token: its name)
+    bytes: Vec<Vec<u8>>,
+    /// first special id, the end-of-text token
+    eot: usize,
+}
+
+/// The tokenizer of the run, by tokens.rs's settings: `LM_TOK_JSON`, or
+/// `tok32k_v1.json` in the `LM_TOKENS` directory. `None`: bytes.
+fn tokenizer() -> Option<Tok> {
+    let path = std::env::var("LM_TOK_JSON")
+        .ok()
+        .or_else(|| std::env::var("LM_TOKENS").ok().map(|d| format!("{d}/tok32k_v1.json")))?;
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let mut bytes: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    let mut ranks = HashMap::new();
+    for m in v["merges"].as_array().unwrap() {
+        let (a, b) = (m[0].as_u64().unwrap() as u32, m[1].as_u64().unwrap() as u32);
+        ranks.insert((a, b), bytes.len() as u32);
+        let joined = [bytes[a as usize].as_slice(), bytes[b as usize].as_slice()].concat();
+        bytes.push(joined);
+    }
+    let eot = v["specials_start"].as_u64().unwrap() as usize;
+    assert_eq!(bytes.len(), eot, "{path}: merges and specials_start");
+    bytes.extend(v["specials"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().as_bytes().to_vec()));
+    assert_eq!(bytes.len(), crate::vocab(), "LM_VOCAB must be the tokenizer's vocabulary ({})", bytes.len());
+    println!("tokenizer: {path}, vocab {}", bytes.len());
+    Some(Tok { ranks, bytes, eot })
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Cls {
+    L,
+    N,
+    S,
+    O,
+}
+
+fn cls(c: char) -> Cls {
+    let mark = matches!(c as u32, 0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F)
+        || (matches!(c as u32, 0x0900..=0x0DFF) && !c.is_alphanumeric() && !c.is_whitespace());
+    if c.is_alphabetic() || mark {
+        Cls::L
+    } else if c.is_numeric() {
+        Cls::N
+    } else if c.is_whitespace() {
+        Cls::S
+    } else {
+        Cls::O
+    }
+}
+
+/// lmbpe v1 pre-tokenization (mu0 `bpe::chunks`): byte ranges of letter
+/// runs, 1-3 digits, symbol runs (each with an optional leading space),
+/// contractions and whitespace runs. Merges never cross a range.
+fn chunks(s: &str) -> Vec<(usize, usize)> {
+    let cs: Vec<(usize, char)> = s.char_indices().collect();
+    let n = cs.len();
+    let end = |i: usize| if i < n { cs[i].0 } else { s.len() };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let start = i;
+        let c = cs[i].1;
+        if c == '\'' && i > 0 && cls(cs[i - 1].1) == Cls::L {
+            let rest = &s[cs[i].0 + 1..];
+            let suffix = ["ll", "ve", "re", "s", "t", "d", "m"]
+                .into_iter()
+                .find(|suf| rest.starts_with(suf) && rest[suf.len()..].chars().next().is_none_or(|a| cls(a) != Cls::L));
+            if let Some(suf) = suffix {
+                i += 1 + suf.len();
+                out.push((cs[start].0, end(i)));
+                continue;
+            }
+        }
+        let mut j = i;
+        if c == ' ' && i + 1 < n && cls(cs[i + 1].1) != Cls::S {
+            j += 1; // a leading space joins the next run
+        }
+        let k = cls(cs[j].1);
+        let mut e = j;
+        while e < n && cls(cs[e].1) == k && (k != Cls::N || e - j < 3) {
+            e += 1;
+        }
+        // a whitespace run leaves its final ' ' to a following non-space
+        if k == Cls::S && e < n && e - j > 1 && cs[e - 1].1 == ' ' {
+            e -= 1;
+        }
+        i = e;
+        out.push((cs[start].0, end(i)));
+    }
+    out
+}
+
+impl Tok {
+    /// One pre-token: the pair with the lowest merge id is joined first
+    /// (mu0 `BpeTokenizer::encode_chunk`).
+    fn encode_chunk(&self, b: &[u8], out: &mut Vec<usize>) {
+        let n = b.len();
+        let mut sym: Vec<u32> = b.iter().map(|&x| x as u32).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<std::cmp::Reverse<(u32, usize)>> = BinaryHeap::new();
+        for i in 0..n.saturating_sub(1) {
+            if let Some(&r) = self.ranks.get(&(sym[i], sym[i + 1])) {
+                heap.push(std::cmp::Reverse((r, i)));
+            }
+        }
+        while let Some(std::cmp::Reverse((r, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j >= n || self.ranks.get(&(sym[i], sym[j])) != Some(&r) {
+                continue;
+            }
+            sym[i] = r;
+            alive[j] = false;
+            let k = next[j];
+            next[i] = k;
+            if k < n {
+                prev[k] = i;
+                if let Some(&r2) = self.ranks.get(&(sym[i], sym[k])) {
+                    heap.push(std::cmp::Reverse((r2, i)));
+                }
+            }
+            let p = prev[i];
+            if p != usize::MAX {
+                if let Some(&r2) = self.ranks.get(&(sym[p], sym[i])) {
+                    heap.push(std::cmp::Reverse((r2, p)));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            out.push(sym[i] as usize);
+            i = next[i];
+        }
+    }
+
+    /// Ids of `s`; a special token's name gives its id.
+    fn encode(&self, s: &str) -> Vec<usize> {
+        let mut out = Vec::new();
+        let plain = |seg: &str, out: &mut Vec<usize>| {
+            for (a, b) in chunks(seg) {
+                self.encode_chunk(&seg.as_bytes()[a..b], out);
+            }
+        };
+        let (mut seg, mut i) = (0, 0);
+        while i < s.len() {
+            let special = (s.as_bytes()[i] == b'<')
+                .then(|| (self.eot..self.bytes.len()).find(|&id| s.as_bytes()[i..].starts_with(&self.bytes[id])))
+                .flatten();
+            match special {
+                Some(id) => {
+                    plain(&s[seg..i], &mut out);
+                    out.push(id);
+                    i += self.bytes[id].len();
+                    seg = i;
+                }
+                None => i += 1,
+            }
+        }
+        plain(&s[seg..], &mut out);
+        out
+    }
+}
+
+/// Ids of a text: the tokenizer's, or its bytes.
+fn encode(tok: Option<&Tok>, text: &[u8]) -> Vec<usize> {
+    match tok {
+        Some(t) => t.encode(&String::from_utf8_lossy(text)),
+        None => text.iter().map(|&b| b as usize).collect(),
+    }
+}
+
+/// Text of one id.
+fn decode(tok: Option<&Tok>, id: usize) -> &[u8] {
+    match tok {
+        Some(t) => &t.bytes[id],
+        None => std::slice::from_ref(&BYTES[id]),
+    }
+}
+
+static BYTES: [u8; 256] = {
+    let mut b = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        b[i] = i as u8;
+        i += 1;
+    }
+    b
+};
+
+/// `tokcheck`: the documents of a shard (up to `GEN_BYTES` tokens), decoded
+/// and encoded again.
+fn tokcheck(tok: &Tok) {
+    let path = std::env::var("GEN_SHARD").expect("tokcheck: GEN_SHARD=<file.u16>");
+    let raw = std::fs::read(&path).unwrap();
+    let limit: usize = env_or("GEN_BYTES", 200_000);
+    let ids: Vec<usize> = raw.chunks_exact(2).take(limit).map(|c| u16::from_le_bytes([c[0], c[1]]) as usize).collect();
+    let (mut docs, mut bad, mut tokens, mut bytes) = (0, 0, 0, 0);
+    for doc in ids.split(|&id| id >= tok.eot).filter(|d| !d.is_empty()) {
+        let text: Vec<u8> = doc.iter().flat_map(|&id| tok.bytes[id].iter().copied()).collect();
+        let again = encode(Some(tok), &text);
+        docs += 1;
+        tokens += doc.len();
+        bytes += text.len();
+        if again != doc {
+            bad += 1;
+            if bad <= 3 {
+                let at = again.iter().zip(doc).position(|(a, b)| a != b).unwrap_or(again.len().min(doc.len()));
+                println!("document {docs}: differs at token {at} of {}", doc.len());
+            }
+        }
+    }
+    println!("tokcheck: {path}: {docs} documents, {tokens} tokens, {bytes} bytes of text, {bad} documents encoded differently");
+    assert_eq!(bad, 0, "tokenizer does not reproduce the shard");
+}
+
+/// The weights of `LM_LOAD`, or the initial ones.
 fn load(cfg: &Cfg) -> Vec<Vec<f64>> {
-    let path = std::env::var("LM_LOAD").expect("gen: LM_LOAD=<weights written by LM_SAVE>");
     let init = cfg.init();
-    let bytes = std::fs::read(&path).unwrap();
     let count: usize = init.iter().map(|p| p.len()).sum();
+    let Ok(path) = std::env::var("LM_LOAD") else {
+        println!("params {count}: no LM_LOAD, initial weights (output is noise)");
+        return init;
+    };
+    let bytes = std::fs::read(&path).unwrap();
     assert_eq!(bytes.len(), 4 * count, "{path}: not the weights of this LM_* configuration");
     println!("params {count} from {path}");
     let mut vals = bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
     init.iter().map(|v| vals.by_ref().take(v.len()).collect()).collect()
 }
 
-/// `check`: both programs on the same bytes.
-fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], ctx: usize, window: usize) {
+/// `check`: both programs on the same positions.
+fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: usize, window: usize) {
     let path = std::env::var("LM_CORPUS").unwrap_or_else(|_| "/mnt/data/scratch/text/enwik8/enwik8".into());
     let corpus = std::fs::read(&path).unwrap();
     let at = corpus.len() * 9 / 10;
-    let text = &corpus[at..at + ctx + 1];
+    // more than enough bytes for ctx + 1 tokens
+    let text = encode(tok, &corpus[at..(at + 16 * (ctx + 1)).min(corpus.len())]);
+    let text = &text[..ctx + 1];
     let vocab = crate::vocab();
     let want = {
         let reference = Windowed::new(rt, cfg, params, ctx);
@@ -634,12 +882,13 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], ctx: usize, window: usize
             (worst_p, worst_at) = (dp, t);
         }
         worst_l = worst_l.max(dl);
-        nll_step -= pg[text[t + 1] as usize].ln();
-        nll_ref -= pw[text[t + 1] as usize].ln();
+        nll_step -= pg[text[t + 1]].ln();
+        nll_ref -= pw[text[t + 1]].ln();
     }
     let bits = |v: f64| v / ctx as f64 / std::f64::consts::LN_2;
+    let unit = if tok.is_some() { "token" } else { "byte" };
     println!(
-        "check: {ctx} positions, step window {window}: worst |Δp| {worst_p:.3e} (position {worst_at}), worst |Δlogit| {worst_l:.3e}; bits per byte window {:.4}, step {:.4}",
+        "check: {ctx} positions, vocab {vocab}, step window {window}: worst |Δp| {worst_p:.3e} (position {worst_at}), worst |Δlogit| {worst_l:.3e}; bits per {unit} window {:.4}, step {:.4}",
         bits(nll_ref),
         bits(nll_step)
     );
@@ -655,84 +904,99 @@ pub fn run(cfg: &Cfg) {
         0 => env_or("GEN_WINDOW", ctx),
         w => w,
     };
+    let tok = tokenizer();
+    let tok = tok.as_ref();
+    if mode == "tokcheck" {
+        return tokcheck(tok.expect("tokcheck: LM_TOK_JSON or LM_TOKENS"));
+    }
+    assert!(tok.is_some() || crate::vocab() >= 256, "bytes need LM_VOCAB >= 256");
     let params = load(cfg);
     let rt = Runtime::cuda_capturable().expect("needs the CUDA backend (an NVIDIA GPU, --features cuda)");
     println!("backend: {:?} — {}", rt.kind(), rt.name());
     if mode == "check" {
-        return check(&rt, cfg, &params, ctx, window);
+        return check(&rt, cfg, &params, tok, ctx, window);
     }
-    let mut text: Vec<u8> = match std::env::var("GEN_PROMPT_FILE") {
+    let prompt: Vec<u8> = match std::env::var("GEN_PROMPT_FILE") {
         Ok(p) => std::fs::read(p).unwrap(),
         Err(_) => std::env::var("GEN_PROMPT").unwrap_or_else(|_| "\n== History ==\n".into()).into_bytes(),
     };
-    assert!(!text.is_empty(), "gen: empty prompt");
+    let mut ids = encode(tok, &prompt);
+    assert!(!ids.is_empty(), "gen: empty prompt");
     let count: usize = env_or("GEN_BYTES", 400);
     let temp: f64 = env_or("GEN_TEMP", 0.8);
     let topk: usize = env_or("GEN_TOPK", 0);
     let seed: u64 = env_or("GEN_SEED", 1);
+    // sampling ends at the end-of-text token
+    let stop = tok.filter(|_| env_or("GEN_STOP", 1) == 1).map(|t| t.eot);
     let mut rng = Rng::new(seed);
-    let prompt_len = text.len();
-    // seconds since the first sampled byte at the end of each quarter
+    let prompt_len = ids.len();
+    let unit = if tok.is_some() { "token" } else { "byte" };
+    // seconds since the first sampled position at the end of each quarter
     let mut marks: Vec<f64> = Vec::new();
-    let (seconds, prompt_seconds) = match mode.as_str() {
-        "step" => {
-            let mut stepper = Stepper::new(&rt, cfg, &params, window);
-            drop(params);
-            stepper.reset(&rt);
-            let t0 = Instant::now();
-            let mut logits = Vec::new();
-            for &b in &text {
-                logits = stepper.step(&rt, b);
-            }
-            let prompt_seconds = t0.elapsed().as_secs_f64();
-            let t0 = Instant::now();
-            for i in 0..count {
-                let b = sample(&logits, temp, topk, &mut rng);
-                text.push(b);
-                logits = stepper.step(&rt, b);
-                if (i + 1) % (count / 4).max(1) == 0 {
-                    marks.push(t0.elapsed().as_secs_f64());
-                }
-            }
-            let seconds = t0.elapsed().as_secs_f64();
-            // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
-            let top: usize = env_or("GEN_PROFILE", 0);
-            if top > 0 {
-                let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
-                let mut times: Vec<(f64, usize)> =
-                    stepper.prog.order().iter().map(|&i| (stepper.prog.time_kernel(&rt, i, 4), i)).collect();
-                let total: f64 = times.iter().map(|t| t.0).sum();
-                times.sort_by(|a, b| b.0.total_cmp(&a.0));
-                println!("profile: {} kernels, {total:.3} ms summed", times.len());
-                for (ms, i) in times.iter().take(top) {
-                    println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
-                }
-            }
-            (seconds, prompt_seconds)
+    let mut step = (mode == "step").then(|| Stepper::new(&rt, cfg, &params, window));
+    let reference = (mode == "window").then(|| Windowed::new(&rt, cfg, &params, ctx));
+    assert!(step.is_some() || reference.is_some(), "GEN_MODE={mode}: step, window, check or tokcheck");
+    drop(params);
+    println!("--- prompt ({prompt_len} {unit}s), then up to {count} sampled (temp {temp}, top-k {topk}, seed {seed}) ---");
+    let mut out = std::io::stdout().lock();
+    let mut text: Vec<u8> = ids.iter().flat_map(|&id| decode(tok, id).iter().copied()).collect();
+    out.write_all(&text).unwrap();
+    out.flush().unwrap();
+    let t0 = Instant::now();
+    let mut logits = Vec::new();
+    if let Some(s) = step.as_mut() {
+        s.reset(&rt);
+        for &id in &ids {
+            logits = s.step(&rt, id);
         }
-        "window" => {
-            let reference = Windowed::new(&rt, cfg, &params, ctx);
-            drop(params);
-            let t0 = Instant::now();
-            for i in 0..count {
-                let logits = reference.next(&rt, &text);
-                text.push(sample(&logits, temp, topk, &mut rng));
-                if (i + 1) % (count / 4).max(1) == 0 {
-                    marks.push(t0.elapsed().as_secs_f64());
-                }
-            }
-            (t0.elapsed().as_secs_f64(), 0.0)
+    }
+    let prompt_seconds = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let mut made = 0;
+    while made < count {
+        if let Some(r) = reference.as_ref() {
+            logits = r.next(&rt, &ids);
         }
-        other => panic!("GEN_MODE={other}: step, window or check"),
-    };
-    println!("--- prompt ({prompt_len} bytes) + {count} sampled bytes (temp {temp}, top-k {topk}, seed {seed}) ---");
-    println!("{}", String::from_utf8_lossy(&text));
-    println!("---");
+        let id = sample(&logits, temp, topk, &mut rng);
+        if Some(id) == stop {
+            break;
+        }
+        ids.push(id);
+        made += 1;
+        // the text as it is produced
+        let piece = decode(tok, id);
+        out.write_all(piece).unwrap();
+        out.flush().unwrap();
+        text.extend_from_slice(piece);
+        if let Some(s) = step.as_mut() {
+            logits = s.step(&rt, id);
+        }
+        if made % (count / 4).max(1) == 0 {
+            marks.push(t0.elapsed().as_secs_f64());
+        }
+    }
+    let seconds = t0.elapsed().as_secs_f64();
+    drop(out);
+    println!("\n---");
+    // `GEN_PROFILE=n`: the n slowest kernels of a step, each timed alone
+    let top: usize = env_or("GEN_PROFILE", 0);
+    if let Some(s) = step.as_ref().filter(|_| top > 0) {
+        let shapes = crate::KSHAPES.with(|k| k.borrow().clone());
+        let mut times: Vec<(f64, usize)> = s.prog.order().iter().map(|&i| (s.prog.time_kernel(&rt, i, 4), i)).collect();
+        let total: f64 = times.iter().map(|t| t.0).sum();
+        times.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("profile: {} kernels, {total:.3} ms summed", times.len());
+        for (ms, i) in times.iter().take(top) {
+            println!("  {ms:.4} ms  k{i} out {:?} reads {:?}", shapes[*i].0, shapes[*i].1);
+        }
+    }
     let what = if mode == "step" { format!("window {window}") } else { format!("ctx {ctx}") };
+    let ended = if made < count { ", ended at end-of-text" } else { "" };
+    let sampled_bytes = text.len() - prompt.len().min(text.len());
     println!(
-        "gen {mode} ({what}): {count} bytes in {seconds:.2}s: {:.1} bytes/s, {:.2} ms/byte (prompt: {prompt_seconds:.2}s)",
-        count as f64 / seconds,
-        1e3 * seconds / count as f64
+        "gen {mode} ({what}): {made} {unit}s ({sampled_bytes} bytes of text) in {seconds:.2}s: {:.1} {unit}s/s, {:.2} ms/{unit} (prompt: {prompt_seconds:.2}s){ended}",
+        made as f64 / seconds,
+        1e3 * seconds / made.max(1) as f64
     );
     let per = (count / 4).max(1) as f64;
     let quarters: Vec<String> = marks
@@ -743,7 +1007,7 @@ pub fn run(cfg: &Cfg) {
             Some(format!("{ms:.2}"))
         })
         .collect();
-    println!("ms/byte by quarter: {}", quarters.join(" "));
+    println!("ms/{unit} by quarter: {}", quarters.join(" "));
     if let Ok(path) = std::env::var("GEN_OUT") {
         std::fs::write(&path, &text).unwrap();
         println!("wrote {path}");
