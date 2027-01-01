@@ -44,6 +44,11 @@ struct StepGraph {
     logits: TensorId,
     /// `[b, 1]`: the id with the largest logit (the highest one of a tie).
     best: TensorId,
+    /// `[b, 3]`: per lane `1 / temperature` (0: the pick is `best`), top-k
+    /// and a uniform number in `[0, 1)`.
+    draw: TensorId,
+    /// `[b, 1]`: the id drawn on the device ([`device_pick`]).
+    pick: TensorId,
     state: Vec<StateIo>,
     /// Intermediates kept as buffers.
     bars: Vec<TensorId>,
@@ -458,7 +463,165 @@ fn step_graph(cfg: &SpinConfig, b: usize, t: usize, ortho: bool) -> StepGraph {
         |a| select(a[1] - a[0], lit(-1.0), a[2]),
     );
     let best = g.reduce(at_top, 1, Monoid::max()).unwrap();
-    StepGraph { graph: g, tokens, ctl, params, derived, logits, best, state, bars }
+    let draw = g.input(&[b, 3]);
+    let pick = device_pick(&mut g, logits, top, best, draw, &mut bars);
+    StepGraph { graph: g, tokens, ctl, params, derived, logits, best, draw, pick, state, bars }
+}
+
+/// How a lane's next token is drawn on the device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Draw {
+    /// Temperature; 0 or less: the most likely token.
+    pub temp: f32,
+    /// Only the `topk` most likely tokens (and any tied with the last of
+    /// them) can be drawn; 0: all.
+    pub topk: usize,
+    /// Uniform in `[0, 1)`, from the host: the same number gives the same token.
+    pub u: f32,
+}
+
+/// The cumulative weights the device's draw inverts, on the host in f64:
+/// per id, the sum of `exp((logit − top) / temp)` over the kept ids up to
+/// it (kept: among the `topk` largest or tied with the last of them).
+pub fn host_cdf(logits: &[f32], d: &Draw) -> Vec<f64> {
+    let k = if d.topk == 0 { logits.len() } else { d.topk.min(logits.len()) };
+    let mut sorted = logits.to_vec();
+    let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+    let (kth, top) = (*kth, logits.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64);
+    let inv = 1.0 / d.temp as f64;
+    logits
+        .iter()
+        .scan(0.0f64, |sum, &v| {
+            if v >= kth {
+                *sum += ((v as f64 - top) * inv).exp();
+            }
+            Some(*sum)
+        })
+        .collect()
+}
+
+/// The id the device draws for `d` from these logits, computed on the host
+/// (the same up to rounding: the device sums in f32).
+pub fn host_pick(logits: &[f32], d: &Draw) -> usize {
+    if d.temp <= 0.0 {
+        let top = logits.iter().fold(f32::MIN, |a, &b| a.max(b));
+        return logits.iter().rposition(|&v| v == top).unwrap();
+    }
+    let cdf = host_cdf(logits, d);
+    let target = d.u as f64 * cdf[cdf.len() - 1];
+    cdf.partition_point(|&c| c <= target).min(cdf.len() - 1)
+}
+
+/// Candidate thresholds per round of the top-k search, and its rounds: the
+/// bracket around the k-th largest logit shrinks by `CANDS` per round, to
+/// below the spacing of f32 logits after `ROUNDS`.
+const CANDS: usize = 32;
+const ROUNDS: usize = 6;
+
+/// The divisor `d` of `vocab` with the smallest `d + vocab / d`.
+fn block_size(vocab: usize) -> usize {
+    (1..=vocab).filter(|d| vocab % d == 0).min_by_key(|d| d + vocab / d).unwrap()
+}
+
+/// The token each lane draws from `softmax(logits / temperature)` over its
+/// top-k (`[b, 1]`, ids as floats), by inverting the cumulative
+/// distribution at `u`:
+/// - the top-k threshold by bracketing: each round counts the logits above
+///   `CANDS − 1` values between `lo` and `hi` and keeps the pair around the
+///   k-th largest (`lo` has at least k logits above it, `hi` fewer);
+/// - the kept probabilities summed per block of ids, the block whose
+///   cumulative sum first exceeds `u · total`, then the id inside it the
+///   same way. Rounding can leave the target just past the block's end;
+///   the pick is then `best`.
+fn device_pick(
+    g: &mut TensorGraph,
+    logits: TensorId,
+    top: TensorId,
+    best: TensorId,
+    draw: TensorId,
+    bars: &mut Vec<TensorId>,
+) -> TensorId {
+    let s: Vec<usize> = g.shape(logits).iter().map(|d| d.n()).collect();
+    let (b, vocab) = (s[0], s[1]);
+    let lane: &[Ix] = &[D(0)];
+    let first: &[Ix] = &[D(0), C(0)];
+    let (inv, topk, uni): (&[Ix], &[Ix], &[Ix]) = (&[D(0), C(0)], &[D(0), C(1)], &[D(0), C(2)]);
+    let cand = |lo: ExprId, hi: ExprId, n: ExprId| lo + (hi - lo) * (n * lit(1.0 / CANDS as f64));
+    let onehot = |x: ExprId, at: ExprId| {
+        let d = x - at;
+        select(lit(0.25) - d * d, ExprId::ONE, ExprId::ZERO)
+    };
+
+    let neg = g.map(&[logits], |a| ExprId::ZERO - a[0]).unwrap();
+    let neg_bottom = g.reduce(neg, 1, Monoid::max()).unwrap();
+    let mut lo = ein(g, &[b], &[], &[(neg_bottom, first)], |a| ExprId::ZERO - a[0] - lit(1.0));
+    let mut hi = ein(g, &[b], &[], &[(top, first)], |a| a[0]);
+    bars.extend([lo, hi]);
+    let m = g.iota(&[CANDS - 1], 0);
+    for _ in 0..ROUNDS {
+        let above = ein(
+            g,
+            &[b, CANDS - 1],
+            &[vocab],
+            &[(logits, &[D(0), D(2)]), (lo, lane), (hi, lane), (m, &[D(1)])],
+            |a| select(a[0] - cand(a[1], a[2], a[3] + lit(1.0)), ExprId::ONE, ExprId::ZERO),
+        );
+        // candidates with k or more logits above them (they come first)
+        let n = ein(g, &[b], &[CANDS - 1], &[(above, &[D(0), D(1)]), (draw, topk)], |a| {
+            select(a[0] - a[1] + lit(0.5), ExprId::ONE, ExprId::ZERO)
+        });
+        let args: &[(TensorId, &[Ix])] = &[(lo, lane), (hi, lane), (n, lane)];
+        let lo2 = ein(g, &[b], &[], args, |a| cand(a[0], a[1], a[2]));
+        let hi2 = ein(g, &[b], &[], args, |a| {
+            select(a[2] - lit(CANDS as f64 - 1.5), a[1], cand(a[0], a[1], a[2] + lit(1.0)))
+        });
+        bars.extend([above, n, lo2, hi2]);
+        (lo, hi) = (lo2, hi2);
+    }
+    let p = ein(
+        g,
+        &[b, vocab],
+        &[],
+        &[(logits, &[D(0), D(1)]), (lo, lane), (top, first), (draw, inv)],
+        |a| select(a[0] - a[1], ((a[0] - a[2]) * a[3]).exp(), ExprId::ZERO),
+    );
+    let bs = block_size(vocab);
+    let nb = vocab / bs;
+    let p3 = g.reshape(p, &[b, nb, bs]).unwrap();
+    let sums = ein(g, &[b, nb], &[bs], &[(p3, &[D(0), D(1), D(2)])], |a| a[0]);
+    let mask_nb = causal(g, nb);
+    let cum = ein(g, &[b, nb], &[nb], &[(sums, &[D(0), D(2)]), (mask_nb, &[D(1), D(2)])], |a| a[0] * a[1].exp());
+    let target = ein(g, &[b], &[], &[(cum, &[D(0), C(nb as i64 - 1)]), (draw, uni)], |a| a[0] * a[1]);
+    bars.extend([p, sums, cum, target]);
+    // the first block whose cumulative sum is above the target
+    let jb = ein(g, &[b], &[nb], &[(cum, &[D(0), D(1)]), (target, lane)], |a| {
+        select(a[0] - a[1], ExprId::ZERO, ExprId::ONE)
+    });
+    let jb = ein(g, &[b], &[], &[(jb, lane)], |a| select(a[0] - lit(nb as f64 - 0.5), lit(nb as f64 - 1.0), a[0]));
+    let jid = g.iota(&[nb], 0);
+    let before = ein(g, &[b], &[nb], &[(cum, &[D(0), D(1)]), (jb, lane), (jid, &[D(1)])], |a| {
+        onehot(a[2] + lit(1.0), a[1]) * a[0]
+    });
+    let row = ein(g, &[b, bs], &[nb], &[(p3, &[D(0), D(2), D(1)]), (jb, lane), (jid, &[D(2)])], |a| {
+        onehot(a[2], a[1]) * a[0]
+    });
+    let mask_bs = causal(g, bs);
+    let within = ein(g, &[b, bs], &[bs], &[(row, &[D(0), D(2)]), (mask_bs, &[D(1), D(2)])], |a| a[0] * a[1].exp());
+    bars.extend([jb, before, row, within]);
+    let ib = ein(g, &[b], &[bs], &[(within, &[D(0), D(1)]), (target, lane), (before, lane)], |a| {
+        select(a[0] - (a[1] - a[2]), ExprId::ZERO, ExprId::ONE)
+    });
+    let ib = ein(g, &[b], &[], &[(ib, lane)], |a| select(a[0] - lit(bs as f64 - 0.5), lit(bs as f64 - 1.0), a[0]));
+    let iid = g.iota(&[bs], 0);
+    let chosen = ein(g, &[b], &[bs], &[(row, &[D(0), D(1)]), (ib, lane), (iid, &[D(1)])], |a| onehot(a[2], a[1]) * a[0]);
+    bars.extend([ib, chosen]);
+    ein(
+        g,
+        &[b, 1],
+        &[],
+        &[(jb, lane), (ib, lane), (chosen, lane), (best, first), (draw, inv)],
+        |a| select(a[4], select(a[2], a[0] * lit(bs as f64) + a[1], a[3]), a[3]),
+    )
 }
 
 /// What one stream carries between runs, per state tensor: any step
@@ -574,6 +737,10 @@ pub struct Lanes {
     ctl: TensorId,
     logits: TensorId,
     best: TensorId,
+    draw: TensorId,
+    pick: TensorId,
+    /// Lanes of the last run had a `Draw` (the input is not all zero).
+    drawn: bool,
     /// The weights and the constants derived from them, in graph order
     /// (`None`: one the step program does not read, so it has no buffer).
     weights: Vec<Option<TensorId>>,
@@ -649,13 +816,13 @@ impl Lanes {
                     .collect()
             }
         };
-        let mut outs = vec![sg.logits, sg.best];
+        let mut outs = vec![sg.logits, sg.best, sg.pick];
         outs.extend(sg.state.iter().map(|s| s.output));
         let (prog, couts, built) = compile_step(rt, &sg.graph, &outs, &sg.bars, &refs, &shared);
         let input = |t: TensorId| prog.input(input_index(&sg.graph, t));
-        let swaps = sg.state.iter().zip(&couts[2..]).map(|(s, o)| (input(s.input), *o)).collect();
+        let swaps = sg.state.iter().zip(&couts[3..]).map(|(s, o)| (input(s.input), *o)).collect();
         let start = LaneState(sg.state.iter().map(|s| s.start.iter().map(|&v| v as f32).collect()).collect());
-        let (tokens, ctl) = (input(sg.tokens), input(sg.ctl));
+        let (tokens, ctl, draw) = (input(sg.tokens), input(sg.ctl), input(sg.draw));
         let weights = wids
             .iter()
             .map(|w| {
@@ -674,6 +841,9 @@ impl Lanes {
             ctl,
             logits: couts[0],
             best: couts[1],
+            draw,
+            pick: couts[2],
+            drawn: false,
             weights,
             swaps,
             lane: sg.state.iter().map(|s| s.lane).collect(),
@@ -773,9 +943,39 @@ impl Lanes {
         self.prog.read(rt, self.best).iter().map(|&v| v as usize).collect()
     }
 
+    /// The token each lane drew in the last run ([`advance_drawn`](Self::advance_drawn)),
+    /// the most likely one for a lane without a `Draw`.
+    pub fn picks(&self, rt: &Runtime) -> Vec<usize> {
+        self.prog.read(rt, self.pick).iter().map(|&v| v as usize).collect()
+    }
+
+    /// [`advance`](Self::advance) with the next token of each lane drawn on
+    /// the device as `draws` say; [`picks`](Self::picks) reads the ids, so
+    /// no logits come back.
+    pub fn advance_drawn(&mut self, rt: &Runtime, work: &[Option<&[usize]>], draws: &[Option<Draw>]) {
+        assert_eq!(draws.len(), self.b, "one entry per lane");
+        let mut rows = vec![0.0f32; 3 * self.b];
+        for (row, d) in rows.chunks_mut(3).zip(draws) {
+            let Some(d) = d else { continue };
+            let k = if d.topk == 0 { self.vocab } else { d.topk.min(self.vocab) };
+            row.copy_from_slice(&[if d.temp > 0.0 { 1.0 / d.temp } else { 0.0 }, k as f32, d.u]);
+        }
+        self.prog.write_queued(rt, self.draw, &rows);
+        self.drawn = true;
+        self.launch(rt, work);
+    }
+
     /// One run with nothing read back ([`logits`](Self::logits) and
     /// [`best`](Self::best) read it afterwards).
     pub fn advance(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) {
+        if self.drawn {
+            self.prog.write_queued(rt, self.draw, &vec![0.0f32; 3 * self.b]);
+            self.drawn = false;
+        }
+        self.launch(rt, work);
+    }
+
+    fn launch(&mut self, rt: &Runtime, work: &[Option<&[usize]>]) {
         assert_eq!(work.len(), self.b, "one entry per lane");
         let mut toks = vec![0.0f32; self.b * self.t];
         let mut ctl = vec![0.0f32; self.b];

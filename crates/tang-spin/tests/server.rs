@@ -5,7 +5,7 @@
 #![cfg(feature = "cuda")]
 
 use tang_gpu::program::Runtime;
-use tang_spin::{Lanes, Next, ServeOpts, SpinConfig, SpinServer, SpinWeights, StepOpts, Weights};
+use tang_spin::{host_pick, uniform, Draw, Lanes, Next, ServeOpts, SpinConfig, SpinServer, SpinWeights, StepOpts, Want, Weights};
 
 fn config() -> SpinConfig {
     SpinConfig {
@@ -59,6 +59,7 @@ fn same(next: &Next, want: &[Vec<f32>], at: usize, what: &str) {
 fn streams_match_the_single_lane_program() {
     let cfg = config();
     let (a, b) = (text(1, 40), text(2, 40));
+    let mut drawn: Vec<usize> = Vec::new();
     // reference: each text alone, one token per run
     let want: Vec<Vec<Vec<f32>>> = {
         let Some(rt) = Runtime::cuda_capturable() else {
@@ -67,6 +68,20 @@ fn streams_match_the_single_lane_program() {
         };
         let weights = SpinWeights::from_f32(&cfg, tensors(&cfg)).unwrap();
         let mut one = Lanes::new(&rt, &cfg, Weights::Host(&weights), 1, 1, StepOpts::default());
+        // a sampling stream: b's first five tokens, then twelve drawn on the device
+        one.reset(&rt, 0);
+        let mut tok = b[4];
+        for &id in &b[..4] {
+            one.step(&rt, 0, id);
+        }
+        for n in 0..12 {
+            let draw = Draw { temp: 0.9, topk: 20, u: uniform(7, n) };
+            one.advance_drawn(&rt, &[Some(&[tok])], &[Some(draw)]);
+            let logits = one.logits(&rt);
+            tok = one.picks(&rt)[0];
+            assert_eq!(tok, host_pick(&logits, &draw), "device and host draw {n}");
+            drawn.push(tok);
+        }
         [&a, &b]
             .into_iter()
             .map(|ids| {
@@ -76,6 +91,7 @@ fn streams_match_the_single_lane_program() {
             .collect()
     };
     let (want_a, want_b) = (&want[0], &want[1]);
+    let sampling = Want::Sample { temp: 0.9, topk: 20, seed: 7 };
 
     let weights = SpinWeights::from_f32(&cfg, tensors(&cfg)).unwrap();
     let opts = ServeOpts { lanes: vec![1, 2], chunk: 8, ..ServeOpts::lanes(2) };
@@ -130,4 +146,17 @@ fn streams_match_the_single_lane_program() {
         same(&sd.step(a[3]).unwrap(), want_a, 3, "d");
         same(&sa.step(a[36]).unwrap(), want_a, 36, "a beside d");
     });
+
+    // a sampling stream is answered with the tokens its seed gives, beside another stream or alone
+    for round in 0..2 {
+        let (ss, mut next) = server.open_as(b[..5].to_vec(), sampling).unwrap();
+        for (n, &want) in drawn.iter().enumerate() {
+            assert_eq!(next, Next::Token(want), "round {round}: draw {n}");
+            if round == 0 && 37 + n < a.len() {
+                same(&sa.step(a[37 + n]).unwrap(), want_a, 37 + n, "a beside a sampling stream");
+            }
+            next = ss.step(want).unwrap();
+        }
+    }
+    drop(sa);
 }

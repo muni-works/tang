@@ -1,22 +1,24 @@
 //! Rate of a `SpinServer` with several streams, each on its own thread:
-//! `serve_bench <weights> <streams> <steps> [greedy] [gather µs]`. Every
+//! `serve_bench <weights> <streams> <steps> [greedy|sample] [gather µs]`. Every
 //! stream opens on the same short prompt and feeds back the most likely
-//! token (`greedy`: the device's pick, no logits read back).
+//! token (`greedy`: the device's pick, no logits read back; `sample`: the
+//! device's draw at temperature 0.8 over the top 40).
 use std::time::{Duration, Instant};
 
-use tang_spin::{Next, ServeOpts, SpinConfig, SpinServer, SpinWeights};
+use tang_spin::{Next, ServeOpts, SpinConfig, SpinServer, SpinWeights, Want};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let usage = "serve_bench <weights> <streams> <steps> [greedy] [gather µs]";
+    let usage = "serve_bench <weights> <streams> <steps> [greedy|sample] [gather µs]";
     let path = args.get(1).expect(usage);
     let streams: usize = args.get(2).and_then(|v| v.parse().ok()).expect(usage);
     let steps: usize = args.get(3).and_then(|v| v.parse().ok()).expect(usage);
     let greedy = args.iter().any(|a| a == "greedy");
+    let sample = args.iter().any(|a| a == "sample");
     let cfg = SpinConfig::load(path).unwrap();
     let weights = SpinWeights::load(path, &cfg).unwrap();
     let mut opts = ServeOpts::lanes(16);
-    if let Some(us) = args.get(4 + greedy as usize).and_then(|v| v.parse().ok()) {
+    if let Some(us) = args.get(4 + (greedy || sample) as usize).and_then(|v| v.parse().ok()) {
         opts.gather = Duration::from_micros(us);
     }
     let gather = opts.gather;
@@ -29,10 +31,16 @@ fn main() {
     let t0 = Instant::now();
     let opened: Vec<f64> = std::thread::scope(|s| {
         let threads: Vec<_> = (0..streams)
-            .map(|_| {
-                s.spawn(|| {
+            .map(|n| {
+                let want = match (greedy, sample) {
+                    (true, _) => Want::Greedy,
+                    (_, true) => Want::Sample { temp: 0.8, topk: 40, seed: n as u64 },
+                    _ => Want::Logits,
+                };
+                let (server, prompt, pick) = (&server, &prompt, &pick);
+                s.spawn(move || {
                     let t = Instant::now();
-                    let (stream, next) = server.open(prompt.clone(), greedy).unwrap();
+                    let (stream, next) = server.open_as(prompt.clone(), want).unwrap();
                     let open = t.elapsed().as_secs_f64();
                     let mut tok = pick(next);
                     for _ in 0..steps {
@@ -49,7 +57,7 @@ fn main() {
     let total = streams * steps;
     println!(
         "serve_bench: {streams} streams x {steps} steps{} (gather {} µs) in {seconds:.2}s: {:.1} tokens/s in all, {:.1} per stream; open {:.1} ms mean",
-        if greedy { ", greedy" } else { "" },
+        if greedy { ", greedy" } else if sample { ", device sampling" } else { "" },
         gather.as_micros(),
         total as f64 / seconds,
         total as f64 / seconds / streams as f64,

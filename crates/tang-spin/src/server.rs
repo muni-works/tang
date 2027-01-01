@@ -20,6 +20,7 @@
 //! run waits a moment for it ([`ServeOpts::gather`]), so streams that run at
 //! the same pace keep sharing runs instead of taking turns.
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,17 +28,40 @@ use std::time::{Duration, Instant};
 use tang_gpu::program::Runtime;
 
 use crate::config::SpinConfig;
-use crate::step::{Lanes, StepOpts, Weights};
+use crate::step::{Draw, Lanes, StepOpts, Weights};
 use crate::weights::SpinWeights;
 
-/// What a stream gets back for a token: the logits to sample from, or (a
-/// greedy stream) the token the device picked.
+/// What a stream gets back for a token: the logits to sample from, or the
+/// token the device picked (a greedy or sampling stream).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     /// `vocab` values.
     Logits(Vec<f32>),
-    /// The id with the largest logit.
+    /// The id with the largest logit, or the one drawn.
     Token(usize),
+}
+
+/// What a stream is answered with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Want {
+    /// `Next::Logits`: the caller samples.
+    Logits,
+    /// `Next::Token`: the most likely token.
+    Greedy,
+    /// `Next::Token`: drawn on the device from `softmax(logits / temp)` over
+    /// the `topk` most likely (0: all). The uniform number of the stream's
+    /// n-th answer is [`uniform`]`(seed, n)`, so the same seed gives the same
+    /// text whatever else the server is doing ([`SpinStream::step_with`]
+    /// takes the number from the caller instead).
+    Sample { temp: f32, topk: usize, seed: u64 },
+}
+
+/// The n-th uniform number in `[0, 1)` of a seed (splitmix64, 24 bits).
+pub fn uniform(seed: u64, n: u64) -> f32 {
+    let mut z = seed.wrapping_add(n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
 }
 
 /// How a server is set up.
@@ -82,8 +106,8 @@ impl ServeOpts {
 }
 
 enum Msg {
-    Open { tokens: Vec<usize>, greedy: bool, reply: Sender<Result<(u64, Next), String>> },
-    Step { id: u64, tok: usize, reply: Sender<Result<Next, String>> },
+    Open { tokens: Vec<usize>, want: Want, u: f32, reply: Sender<Result<(u64, Next), String>> },
+    Step { id: u64, tok: usize, u: f32, reply: Sender<Result<Next, String>> },
     Close { id: u64 },
     Stats { reply: Sender<ServeStats> },
 }
@@ -101,6 +125,9 @@ pub struct SpinStream {
     tx: Sender<Msg>,
     id: u64,
     vocab: usize,
+    /// The seed of a sampling stream, and how many answers it has had.
+    seed: Option<u64>,
+    drawn: AtomicU64,
 }
 
 impl SpinServer {
@@ -188,6 +215,15 @@ impl SpinServer {
     /// Prefill `tokens` (non-empty) and return the stream plus what follows
     /// the last one. A `greedy` stream is answered with `Next::Token`.
     pub fn open(&self, tokens: Vec<usize>, greedy: bool) -> Result<(SpinStream, Next), String> {
+        self.open_as(tokens, if greedy { Want::Greedy } else { Want::Logits })
+    }
+
+    /// [`open`](Self::open) for any [`Want`].
+    pub fn open_as(&self, tokens: Vec<usize>, want: Want) -> Result<(SpinStream, Next), String> {
+        let seed = match want {
+            Want::Sample { seed, .. } => Some(seed),
+            _ => None,
+        };
         if tokens.is_empty() {
             return Err("open: no tokens".into());
         }
@@ -195,20 +231,28 @@ impl SpinServer {
             return Err(format!("open: token {bad} of a vocabulary of {}", self.cfg.vocab));
         }
         let (reply, answer) = channel();
-        self.tx.send(Msg::Open { tokens, greedy, reply }).map_err(|_| gone())?;
+        let u = seed.map_or(0.0, |s| uniform(s, 0));
+        self.tx.send(Msg::Open { tokens, want, u, reply }).map_err(|_| gone())?;
         let (id, next) = answer.recv().map_err(|_| gone())??;
-        Ok((SpinStream { tx: self.tx.clone(), id, vocab: self.cfg.vocab }, next))
+        Ok((SpinStream { tx: self.tx.clone(), id, vocab: self.cfg.vocab, seed, drawn: AtomicU64::new(1) }, next))
     }
 }
 
 impl SpinStream {
     /// Feed `tok`, get what follows it.
     pub fn step(&self, tok: usize) -> Result<Next, String> {
+        let u = self.seed.map_or(0.0, |s| uniform(s, self.drawn.fetch_add(1, Ordering::Relaxed)));
+        self.step_with(tok, u)
+    }
+
+    /// [`step`](Self::step) with the uniform number in `[0, 1)` a sampling
+    /// stream draws its answer with (other streams ignore it).
+    pub fn step_with(&self, tok: usize, u: f32) -> Result<Next, String> {
         if tok >= self.vocab {
             return Err(format!("step: token {tok} of a vocabulary of {}", self.vocab));
         }
         let (reply, answer) = channel();
-        self.tx.send(Msg::Step { id: self.id, tok, reply }).map_err(|_| gone())?;
+        self.tx.send(Msg::Step { id: self.id, tok, u, reply }).map_err(|_| gone())?;
         answer.recv().map_err(|_| gone())?
     }
 }
@@ -228,16 +272,27 @@ struct Stream {
     id: u64,
     /// Its lane of the current decode program.
     lane: usize,
-    greedy: bool,
+    want: Want,
+    /// The uniform number of its next answer.
+    u: f32,
     /// Prompt tokens not fed yet.
     prompt: VecDeque<usize>,
     /// The token of a `step` waiting for its run.
-    want: Option<usize>,
+    tok: Option<usize>,
     /// Who waits for this stream's next answer.
     opener: Option<Sender<Result<(u64, Next), String>>>,
     stepper: Option<Sender<Result<Next, String>>>,
     /// Answered by the last run and not heard from since.
     due: bool,
+}
+
+impl Stream {
+    fn draw(&self) -> Option<Draw> {
+        match self.want {
+            Want::Sample { temp, topk, .. } => Some(Draw { temp, topk, u: self.u }),
+            _ => None,
+        }
+    }
 }
 
 struct Sched {
@@ -281,7 +336,7 @@ impl Sched {
             }
             // streams answered by the last run are on their way back: give them a moment
             let t0 = Instant::now();
-            while self.streams.iter().any(|s| s.due) && self.streams.iter().any(|s| s.want.is_some()) {
+            while self.streams.iter().any(|s| s.due) && self.streams.iter().any(|s| s.tok.is_some()) {
                 let Some(left) = (self.answered + self.gather).checked_duration_since(Instant::now()) else { break };
                 match rx.recv_timeout(left) {
                     Ok(msg) => self.take(msg),
@@ -300,14 +355,14 @@ impl Sched {
 
     /// A run is due: a prompt to feed or a step to take.
     fn busy(&self) -> bool {
-        self.streams.iter().any(|s| s.want.is_some() || !s.prompt.is_empty())
+        self.streams.iter().any(|s| s.tok.is_some() || !s.prompt.is_empty())
     }
 
     fn take(&mut self, msg: Msg) {
         match msg {
             Msg::Open { .. } => self.waiting.push_back(msg),
-            Msg::Step { id, tok, reply } => match self.streams.iter_mut().find(|s| s.id == id) {
-                Some(s) => (s.want, s.stepper, s.due) = (Some(tok), Some(reply), false),
+            Msg::Step { id, tok, u, reply } => match self.streams.iter_mut().find(|s| s.id == id) {
+                Some(s) => (s.tok, s.u, s.stepper, s.due) = (Some(tok), u, Some(reply), false),
                 None => drop(reply.send(Err("step: no such stream".into()))),
             },
             Msg::Close { id } => {
@@ -325,7 +380,7 @@ impl Sched {
     fn admit(&mut self) {
         let max = self.tiers.last().unwrap().b;
         while self.streams.len() < max {
-            let Some(Msg::Open { tokens, greedy, reply }) = self.waiting.pop_front() else { break };
+            let Some(Msg::Open { tokens, want, u, reply }) = self.waiting.pop_front() else { break };
             let id = self.next_id;
             self.next_id += 1;
             // a lane of the current program for now; `settle` moves everyone if it is too small
@@ -333,9 +388,10 @@ impl Sched {
             self.streams.push(Stream {
                 id,
                 lane,
-                greedy,
+                want,
+                u,
                 prompt: tokens.into(),
-                want: None,
+                tok: None,
                 opener: Some(reply),
                 stepper: None,
                 due: false,
@@ -370,7 +426,7 @@ impl Sched {
         let chunk = pre.t;
         if self.filling.is_none() {
             // a prompt still whole (nothing of it fed) with a chunk or more to go
-            let fresh = self.streams.iter().find(|s| s.opener.is_some() && s.want.is_none() && s.prompt.len() >= chunk);
+            let fresh = self.streams.iter().find(|s| s.opener.is_some() && s.tok.is_none() && s.prompt.len() >= chunk);
             let Some(s) = fresh else { return };
             // only a prompt not started in its lane: its state is still the empty one
             self.filling = Some(s.id);
@@ -380,7 +436,10 @@ impl Sched {
         let s = self.streams.iter_mut().find(|s| s.id == id).unwrap();
         let ids: Vec<usize> = s.prompt.drain(..chunk).collect();
         let t0 = Instant::now();
-        pre.advance(&self.rt, &[Some(&ids)]);
+        match s.draw() {
+            Some(d) if s.prompt.is_empty() => pre.advance_drawn(&self.rt, &[Some(&ids)], &[Some(d)]),
+            _ => pre.advance(&self.rt, &[Some(&ids)]),
+        }
         self.stats.chunks += 1;
         if s.prompt.len() >= chunk {
             return;
@@ -389,12 +448,14 @@ impl Sched {
         self.filling = None;
         self.tiers[self.cur].take(&self.rt, s.lane, pre, 0);
         if s.prompt.is_empty() {
-            let next = if s.greedy {
-                Next::Token(pre.best(&self.rt)[0])
-            } else {
-                let mut logits = pre.logits(&self.rt);
-                logits.truncate(pre.vocab);
-                Next::Logits(logits)
+            let next = match s.want {
+                Want::Greedy => Next::Token(pre.best(&self.rt)[0]),
+                Want::Sample { .. } => Next::Token(pre.picks(&self.rt)[0]),
+                Want::Logits => {
+                    let mut logits = pre.logits(&self.rt);
+                    logits.truncate(pre.vocab);
+                    Next::Logits(logits)
+                }
             };
             let _ = s.opener.take().unwrap().send(Ok((s.id, next)));
             (s.due, self.answered) = (true, Instant::now());
@@ -409,19 +470,22 @@ impl Sched {
         let chunk = self.pre.as_ref().map_or(usize::MAX, |p| p.t);
         let mut fed: Vec<[usize; 1]> = vec![[0]; prog.b];
         let mut active = vec![false; prog.b];
+        let mut draws: Vec<Option<Draw>> = vec![None; prog.b];
         for s in &mut self.streams {
             // a prompt with whole chunks to go waits for the prefill program
-            let chunks_left = s.opener.is_some() && s.want.is_none() && s.prompt.len() >= chunk;
+            let chunks_left = s.opener.is_some() && s.tok.is_none() && s.prompt.len() >= chunk;
             if Some(s.id) == self.filling || chunks_left {
                 continue;
             }
             let tok = match s.prompt.pop_front() {
                 Some(tok) => Some(tok),
-                None => s.want.take(),
+                None => s.tok.take(),
             };
             if let Some(tok) = tok {
                 fed[s.lane] = [tok];
                 active[s.lane] = true;
+                // only the run that answers draws
+                draws[s.lane] = s.draw().filter(|_| s.prompt.is_empty());
             }
         }
         if !active.iter().any(|&a| a) {
@@ -429,19 +493,24 @@ impl Sched {
         }
         let work: Vec<Option<&[usize]>> = (0..prog.b).map(|l| active[l].then(|| fed[l].as_slice())).collect();
         let t0 = Instant::now();
-        prog.advance(&self.rt, &work);
+        if draws.iter().any(|d| d.is_some()) {
+            prog.advance_drawn(&self.rt, &work, &draws);
+        } else {
+            prog.advance(&self.rt, &work);
+        }
         self.stats.runs += 1;
         self.stats.tokens += active.iter().filter(|&&a| a).count();
         // answers: streams whose prompt is in, and streams that stepped
         let due = |s: &Stream| active[s.lane] && s.prompt.is_empty();
-        let logits = self.streams.iter().any(|s| due(s) && !s.greedy).then(|| prog.logits(&self.rt));
-        let best = self.streams.iter().any(|s| due(s) && s.greedy).then(|| prog.best(&self.rt));
+        // a lane without a draw picks its most likely token: one read for greedy and sampling streams
+        let logits = self.streams.iter().any(|s| due(s) && s.want == Want::Logits).then(|| prog.logits(&self.rt));
+        let picks = self.streams.iter().any(|s| due(s) && s.want != Want::Logits).then(|| prog.picks(&self.rt));
         let vocab = prog.vocab;
         self.stats.busy += t0.elapsed().as_secs_f64();
         for s in self.streams.iter_mut().filter(|s| due(s)) {
             s.due = true;
-            let next = match (&best, &logits) {
-                (Some(best), _) if s.greedy => Next::Token(best[s.lane]),
+            let next = match (&picks, &logits) {
+                (Some(picks), _) if s.want != Want::Logits => Next::Token(picks[s.lane]),
                 (_, Some(logits)) => Next::Logits(logits[s.lane * vocab..(s.lane + 1) * vocab].to_vec()),
                 _ => unreachable!(),
             };

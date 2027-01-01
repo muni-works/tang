@@ -21,7 +21,7 @@ pub mod weights;
 
 pub use config::SpinConfig;
 #[cfg(feature = "cuda")]
-pub use server::{Next, ServeOpts, ServeStats, SpinServer, SpinStream};
+pub use server::{uniform, Next, ServeOpts, ServeStats, SpinServer, SpinStream, Want};
 #[cfg(feature = "cuda")]
-pub use step::{prefill, LaneState, Lanes, Phases, StepOpts, Weights};
+pub use step::{host_cdf, host_pick, prefill, Draw, LaneState, Lanes, Phases, StepOpts, Weights};
 pub use weights::SpinWeights;

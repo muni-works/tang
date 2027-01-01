@@ -6,6 +6,7 @@
 //! line, sampling, the tokenizer and the checks against the forward program.
 //!
 //! `GEN_MODE`:
+//! - `drawcheck`: the device's sampling against the host's (see `drawcheck`).
 //! - `step` (default): one program per byte. It takes the byte and the
 //!   carried state of every block and returns the next-byte logits and the
 //!   new state, so a byte costs the same at any length of text. The state of
@@ -72,7 +73,7 @@ use std::time::Instant;
 use super::*;
 use crate::{compile, env_or, inputs_of, weights_of, Cfg};
 use tang_gpu::program::{Program, Runtime};
-use tang_spin::{prefill, Lanes, SpinConfig, SpinWeights, StepOpts, Weights};
+use tang_spin::{host_cdf, host_pick, prefill, Draw, Lanes, SpinConfig, SpinWeights, StepOpts, Weights};
 use tang_train::Rng;
 
 // ─── settings file of a checkpoint ──────────────────────────────────────────
@@ -671,6 +672,73 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
     println!("check: ok (worst |Δp| {worst_all:.3e}, tolerance {tol:.1e})");
 }
 
+/// A uniform number in `[0, 1)` as the device takes it.
+fn uniform(rng: &mut Rng) -> f32 {
+    (rng.next_f64() as f32).min(1.0 - f32::EPSILON / 2.0)
+}
+
+/// `drawcheck`: the device's draws against the host's from the same logits
+/// and the same uniform numbers, `GEN_BYTES` runs of `GEN_LANES` lanes (each
+/// fed what the device drew, idle now and then), lane `j` with setting
+/// `j mod 6` of the list below. A draw counts as the same when the ids are
+/// equal, as within rounding when the host's cumulative weights put the
+/// target within `GEN_TOL` (default 2e-6, of the total) of the device's id.
+fn drawcheck(rt: &Runtime, s: &mut Lanes, start: usize, count: usize, seed: u64) {
+    let settings: [(f32, usize); 6] = [(0.8, 0), (1.0, 40), (0.7, 200), (1.3, 1), (0.0, 0), (0.5, 5000)];
+    let tol: f64 = env_or("GEN_TOL", 2e-6);
+    let (lanes, vocab) = (s.b, s.vocab);
+    let mut rngs: Vec<Rng> = (0..lanes).map(|j| Rng::new(seed + j as u64)).collect();
+    let mut next = vec![start; lanes];
+    // per setting: draws, same id, within rounding, wrong; and the largest distance
+    let mut tally = [[0usize; 4]; 6];
+    let mut worst = [0.0f64; 6];
+    for step in 0..count {
+        let fed: Vec<[usize; 1]> = next.iter().map(|&id| [id]).collect();
+        let idle = |j: usize| step > 0 && (step + 3 * j) % 11 == 0;
+        let work: Vec<Option<&[usize]>> = (0..lanes).map(|j| (!idle(j)).then(|| fed[j].as_slice())).collect();
+        let draws: Vec<Option<Draw>> = (0..lanes)
+            .map(|j| {
+                let (temp, topk) = settings[j % 6];
+                (!idle(j)).then(|| Draw { temp, topk, u: uniform(&mut rngs[j]) })
+            })
+            .collect();
+        s.advance_drawn(rt, &work, &draws);
+        let (picks, logits) = (s.picks(rt), s.logits(rt));
+        for j in (0..lanes).filter(|&j| !idle(j)) {
+            let (d, row, got) = (draws[j].unwrap(), &logits[j * vocab..(j + 1) * vocab], picks[j]);
+            let t = &mut tally[j % 6];
+            t[0] += 1;
+            next[j] = got;
+            if got == host_pick(row, &d) {
+                t[1] += 1;
+                continue;
+            }
+            // how far the target is from the device's id, in the host's weights
+            let miss = if d.temp <= 0.0 || got >= vocab {
+                f64::INFINITY
+            } else {
+                let cdf = host_cdf(row, &d);
+                let (total, below) = (cdf[vocab - 1], if got == 0 { 0.0 } else { cdf[got - 1] });
+                let target = d.u as f64 * total;
+                if cdf[got] == below { f64::INFINITY } else { (below - target).max(target - cdf[got]) / total }
+            };
+            worst[j % 6] = worst[j % 6].max(miss);
+            t[if miss <= tol { 2 } else { 3 }] += 1;
+        }
+    }
+    println!("drawcheck: {count} runs of {lanes} lanes, vocabulary {vocab}, tolerance {tol:.1e} of the total weight");
+    let mut wrong = 0;
+    for (i, ((temp, topk), t)) in settings.iter().zip(&tally).enumerate().filter(|(_, (_, t))| t[0] > 0) {
+        println!(
+            "  temp {temp}, top-k {topk}: {} draws, {} the same id, {} within rounding (farthest {:.2e}), {} wrong",
+            t[0], t[1], t[2], worst[i], t[3]
+        );
+        wrong += t[3];
+    }
+    println!("drawcheck: {}", if wrong == 0 { "ok" } else { "FAILED" });
+    assert_eq!(wrong, 0, "drawcheck: device and host draws differ");
+}
+
 pub fn run(cfg: &Cfg) {
     let mode = std::env::var("GEN_MODE").unwrap_or_else(|_| "step".into());
     let ctx: usize = env_or("LM_CTX", 256);
@@ -765,7 +833,7 @@ pub fn run(cfg: &Cfg) {
         );
         println!("ms/{unit} by quarter: {}", quarters(&marks));
     } else {
-        assert!(mode == "step", "GEN_MODE={mode}: step, window, check, tokcheck or sidecar");
+        assert!(mode == "step" || mode == "drawcheck", "GEN_MODE={mode}: step, window, check, drawcheck, tokcheck or sidecar");
         // `GEN_LANES = b[,b…]`: step programs of b lanes, each sampling b
         // streams from the prompt (seeds `GEN_SEED + lane`); lane 0 of the
         // first is the one printed. `GEN_CHUNK = t`: the prompt goes in t
@@ -786,8 +854,14 @@ pub fn run(cfg: &Cfg) {
         let mut programs = vec![first];
         programs.extend(rest);
         drop(weights);
-        // greedy: the device picks, no logits come back
+        if mode == "drawcheck" {
+            return drawcheck(&rt, &mut programs[0], prompt_ids[0], count, seed);
+        }
+        // the device picks (the most likely token, or a draw with the lane's
+        // uniform number) and no logits come back; `GEN_DEVICE=0`: the
+        // logits come back and the host samples
         let greedy = temp <= 0.0;
+        let device = greedy || env_or("GEN_DEVICE", 1) == 1;
         for (tier, s) in programs.iter_mut().enumerate() {
             let lanes = s.b;
             let t0 = Instant::now();
@@ -825,10 +899,17 @@ pub fn run(cfg: &Cfg) {
                 }
                 total += stepping;
                 made += 1;
-                s.advance(&rt, &work);
+                if device && !greedy {
+                    let draws: Vec<Option<Draw>> = (0..lanes)
+                        .map(|j| live[j].then(|| Draw { temp: temp as f32, topk, u: uniform(&mut rngs[j]) }))
+                        .collect();
+                    s.advance_drawn(&rt, &work, &draws);
+                } else {
+                    s.advance(&rt, &work);
+                }
                 let tr = Instant::now();
-                if greedy {
-                    next = s.best(&rt);
+                if device {
+                    next = if greedy { s.best(&rt) } else { s.picks(&rt) };
                     read_s += tr.elapsed().as_secs_f64();
                 } else {
                     let all = s.logits(&rt);
@@ -848,7 +929,11 @@ pub fn run(cfg: &Cfg) {
                 println!("\n---");
             }
             let ended = if live.iter().any(|&l| !l) { ", lanes ended at end-of-text" } else { "" };
-            let pick = if greedy { ", device argmax" } else { "" };
+            let pick = match (greedy, device) {
+                (true, _) => ", device argmax",
+                (false, true) => ", device sampling",
+                (false, false) => ", host sampling",
+            };
             println!(
                 "gen step (window {window}, {lanes} lanes, prompt in chunks of {chunk}{pick}): {made} runs, {total} {unit}s over all lanes in {seconds:.2}s: {:.1} {unit}s/s in all, {:.1} per lane, {:.2} ms/run (prompt of {} {unit}s: {prompt_seconds:.2}s){ended}",
                 total as f64 / seconds,
