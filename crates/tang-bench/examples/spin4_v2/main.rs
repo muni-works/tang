@@ -20,6 +20,7 @@ use tang_bench::ir_model::compile_with_barriers;
 mod ir;
 mod ngram;
 mod tasks;
+mod tokens;
 use ir::{input_index, lm_forward, lm_train, ns_residual, spin_extras, Arch, Init, LmDims, LmGraph, SpinOpts};
 use tang_compile::tensor::{numel, Op, TensorGraph, TensorId};
 use tang_gpu::program::{Program, Runtime};
@@ -1073,7 +1074,9 @@ fn kernel_kind(out: &[usize], reads: &[Vec<usize>]) -> &'static str {
 fn train(cfg: &Cfg) {
     let path = std::env::var("LM_CORPUS")
         .unwrap_or_else(|_| "/mnt/data/scratch/text/enwik8/enwik8".into());
-    let corpus = std::fs::read(&path).unwrap();
+    // `LM_TOKENS=dir`: token shards in place of the bytes (tokens.rs)
+    let toks = tokens::Tokens::from_env();
+    let corpus = if toks.is_some() { Vec::new() } else { std::fs::read(&path).unwrap() };
     // enwik8 standard split: 90M train, 5M validation, 5M test (bytes)
     let (a, b) = if corpus.len() == 100_000_000 {
         (90_000_000, 95_000_000)
@@ -1193,7 +1196,10 @@ fn train(cfg: &Cfg) {
         let profiled = prof.is_some() && s >= prof_at && s < prof_at + prof_n;
         let tp = Instant::now();
         for b in 0..batch {
-            let (wx, wy) = lm_window(train, &mut rng, ctx);
+            let (wx, wy) = match &toks {
+                Some(t) => t.window(&mut rng, ctx),
+                None => lm_window(train, &mut rng, ctx),
+            };
             // the CPU run draws one number per sample (its pass count, if random)
             let r = rng.next_u64() >> 33;
             stop[b] = if v2_pre() > 0 {
@@ -1280,7 +1286,10 @@ fn train(cfg: &Cfg) {
                 p.write(&prog);
             }
         }
-        if (s + 1) % log == 0 {
+        if let Some(t) = toks.as_ref().filter(|_| (s + 1) % log == 0) {
+            t.log(s + 1, running / log as f64, log * batch * ctx, t0.elapsed().as_secs_f64());
+            running = 0.0;
+        } else if (s + 1) % log == 0 {
             println!(
                 "step {} train_bpc {:.3} elapsed {:.0}s",
                 s + 1,
@@ -1394,9 +1403,12 @@ fn train(cfg: &Cfg) {
     let t_eval = Instant::now();
     let mut evals = Vec::new();
     let val_bytes: usize = env_or("LM_VAL_BYTES", 1_000_000);
-    evals.extend(score_split(&rt, cfg, &params, "val", val, val_bytes, ctx));
+    match &toks {
+        Some(t) => evals.extend(t.score(&rt, cfg, &params, ctx)),
+        None => evals.extend(score_split(&rt, cfg, &params, "val", val, val_bytes, ctx)),
+    }
     let test_bytes: usize = env_or("LM_TEST_BYTES", 0);
-    if test_bytes > 0 {
+    if test_bytes > 0 && toks.is_none() {
         evals.extend(score_split(&rt, cfg, &params, "test", test, test_bytes, ctx));
     }
     cols.push(("eval_seconds".into(), t_eval.elapsed().as_secs_f64()));
