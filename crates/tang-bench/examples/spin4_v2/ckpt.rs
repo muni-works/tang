@@ -6,6 +6,7 @@
 //! Adam's two moments for every weight, so that file is twice the size of the
 //! weights (three times the weights on disk in all). Both are written under
 //! a temporary name and renamed, so a crash never leaves a half file.
+//! `LM_SAVE_KEEP=1` keeps each checkpoint's weights as `<file>.step<n>`.
 //!
 //! `LM_RESUME=<file>`: a run with the same settings continues at the saved
 //! step: the schedule at that position of the whole `LM_STEPS`, the moments
@@ -33,14 +34,19 @@ fn le(vals: &[Vec<f32>]) -> Vec<u8> {
     vals.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-fn write_renamed(path: &str, parts: &[&[u8]]) {
+/// Writes `<path>.tmp` and returns its name.
+fn write_tmp(path: &str, parts: &[&[u8]]) -> String {
     let tmp = format!("{path}.tmp");
     let mut f = std::fs::File::create(&tmp).unwrap_or_else(|e| panic!("{tmp}: {e}"));
     for p in parts {
         f.write_all(p).unwrap();
     }
     f.sync_all().unwrap();
-    std::fs::rename(&tmp, path).unwrap();
+    tmp
+}
+
+fn write_renamed(path: &str, parts: &[&[u8]]) {
+    std::fs::rename(write_tmp(path, parts), path).unwrap();
 }
 
 /// The state read back from `LM_RESUME`.
@@ -105,10 +111,20 @@ impl Every {
         let weights = le(p);
         let n = (weights.len() / 4) as u64;
         let head: Vec<u8> = [done as u64, hash(&weights), n].iter().flat_map(|w| w.to_le_bytes()).collect();
-        // the resume file first: between the two renames the pair does not
-        // match, and a resume says so instead of mixing two saves
-        write_renamed(&format!("{path}.resume"), &[MAGIC, &head, &le(m), &le(v)]);
-        write_renamed(path, &[&weights]);
+        // both files are written before either is renamed, so the pair is
+        // out of step only between two renames; a resume in that gap says so
+        // instead of mixing two saves
+        let side = format!("{path}.resume");
+        let side_tmp = write_tmp(&side, &[MAGIC, &head, &le(m), &le(v)]);
+        let tmp = write_tmp(path, &[&weights]);
+        std::fs::rename(side_tmp, &side).unwrap();
+        std::fs::rename(tmp, path).unwrap();
+        // `LM_SAVE_KEEP=1`: each checkpoint's weights stay as `<file>.step<n>`
+        if std::env::var("LM_SAVE_KEEP").is_ok() {
+            let kept = format!("{path}.step{done}");
+            let _ = std::fs::remove_file(&kept);
+            std::fs::hard_link(path, &kept).unwrap();
+        }
         super::ir::generate::write_settings(cfg, path, n as usize);
         println!("checkpoint: step {done} in {path}");
     }
