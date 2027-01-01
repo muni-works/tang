@@ -11,6 +11,8 @@
 //! `TASK=brk` real source code (`TASK_CORPUS`, vocab 256): at every closing bracket
 //!            `)` `]` `}` the nesting depth it closes (0..15, counted from the window
 //!            start, which is a top-level line). Held-out end of the file for tests.
+//! `TASK=dyk` made-up bracket stream (vocab 256): filler letters and `(` `)`; target at
+//!            every `)` the depth it closes. Nothing to misread: only the count is tested.
 //! Trained at length 64 with event probability `P` (writes/reads for `ff`,
 //! resets otherwise; default 0.1); scored at 64, 256, 1024 with the same `P`
 //! and at 1024 with `P/8` ("sparse": gaps longer than any training window).
@@ -26,6 +28,8 @@ pub struct Sample {
     m: Vec<f32>,
     /// `brk`: bytes back to the bracket a closer matches (0: none in the window)
     d: Vec<u32>,
+    /// `brk`: the depth itself (the target is `depth % TASK_MOD` when that is set)
+    k: Vec<u8>,
 }
 
 fn unif(rng: &mut Rng) -> f64 {
@@ -143,6 +147,7 @@ const S3: [[usize; 3]; 6] = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [1, 2, 0], [2, 0, 
 fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
     let (mut x, mut y, mut m) = (vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]);
     let mut d = vec![0u32; len];
+    let mut k = Vec::new();
     match task {
         "ff" => {
             let mut last = 0;
@@ -206,6 +211,10 @@ fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
                     break s;
                 }
             };
+            // `TASK_MOD = k`: the target is depth mod k, so long windows have no unseen class;
+            // `TASK_DEEP = g`: a bracket at depth d weighs g^(d-1) in the loss (rare deep levels up)
+            let (modk, deep): (i32, f32) = (env_or("TASK_MOD", 0), env_or("TASK_DEEP", 1.0));
+            k = vec![0u8; len];
             let mut depth = 0i32;
             let mut open = Vec::new();
             for i in 0..len {
@@ -216,8 +225,10 @@ fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
                         open.push(i);
                     }
                     2 => {
-                        y[i] = depth.clamp(0, 15) as f32;
-                        m[i] = 1.0;
+                        let c = depth.clamp(0, 15);
+                        k[i] = c as u8;
+                        y[i] = if modk > 0 { c % modk } else { c } as f32;
+                        m[i] = deep.powi((c - 1).clamp(0, 5));
                         d[i] = open.pop().map_or(0, |o| (i - o) as u32);
                         depth = (depth - 1).max(0);
                     }
@@ -225,9 +236,37 @@ fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
                 }
             }
         }
-        _ => panic!("TASK=ff|z5|s3|brk"),
+        "dyk" => {
+            // made-up bracket stream: lowercase filler, a bracket with probability `p`;
+            // it opens with probability (cap - depth) / cap, so every depth up to the
+            // cap (`TASK_CAP`, 6) is common at any length. Target at a closer as in `brk`.
+            let (modk, cap): (i32, i32) = (env_or("TASK_MOD", 0), env_or("TASK_CAP", 6));
+            k = vec![0u8; len];
+            let mut depth = 0i32;
+            let mut open = Vec::new();
+            for i in 0..len {
+                if unif(rng) >= p {
+                    x[i] = (b'a' + pick(rng, 26) as u8) as f32;
+                } else if unif(rng) * (cap as f64) < (cap - depth) as f64 {
+                    x[i] = b'(' as f32;
+                    depth += 1;
+                    open.push(i);
+                } else {
+                    x[i] = b')' as f32;
+                    k[i] = depth as u8;
+                    y[i] = if modk > 0 { depth % modk } else { depth } as f32;
+                    m[i] = 1.0;
+                    d[i] = open.pop().map_or(0, |o| (i - o) as u32);
+                    depth -= 1;
+                }
+            }
+        }
+        _ => panic!("TASK=ff|z5|s3|brk|dyk"),
     }
-    Sample { x, y, m, d }
+    if k.is_empty() {
+        k = y.iter().map(|&v| v as u8).collect();
+    }
+    Sample { x, y, m, d, k }
 }
 
 /// A forward program at one (batch, length) whose weights can be reloaded.
@@ -295,7 +334,7 @@ impl Evaler {
                     if split {
                         let dist = s.d[k];
                         let at = [
-                            (s.y[k] as usize).min(15),
+                            (s.k[k] as usize).min(15),
                             if dist == 0 { 15 } else { (dist.ilog2() as usize).min(14) },
                             k * 8 / t,
                         ];
