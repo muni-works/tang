@@ -7,6 +7,7 @@
 //! LM_STEPS LM_BATCH LM_CTX LM_SEED LM_TAG LM_EVAL LM_LOG LM_CORPUS`,
 //! plus `LM_NS` (Newton–Schulz steps of the SpinBlock's `N⁻¹`, default 6).
 //! Writes `$LM_OUT/text_<tag>_<seed>.json` (default /tmp/opencode/threads3/text).
+//! `LM_TOKENS=<dir> LM_VOCAB=<n>`: token shards in place of bytes (tokens.rs).
 //!
 //! `cargo run --release -p tang-bench --features cuda --example spin_lm_gpu`
 //!
