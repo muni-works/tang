@@ -469,6 +469,43 @@ pub struct Program {
     /// takes back the one recorded for the new layout).
     #[cfg(feature = "cuda")]
     graph_cache: Vec<(Vec<usize>, cudarc::driver::CudaGraph)>,
+    /// CUDA: page-locked staging of [`write_queued`](Self::write_queued), per slot.
+    #[cfg(feature = "cuda")]
+    staged: std::cell::RefCell<std::collections::HashMap<usize, Staged>>,
+    /// CUDA: page-locked scratch of [`read_words_all`](Self::read_words_all).
+    #[cfg(feature = "cuda")]
+    scratch: std::cell::RefCell<Option<Staged>>,
+}
+
+/// Page-locked host memory an upload is queued from
+/// ([`Program::write_queued`]): the copy reads it after the call returns.
+#[cfg(feature = "cuda")]
+struct Staged {
+    host: *mut f32,
+    len: usize,
+    /// A copy out of it may still be queued.
+    pending: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl Staged {
+    fn new(d: &CudaDevice, len: usize) -> Self {
+        use cudarc::driver::sys;
+        d.stream.context().bind_to_thread().expect("bind context");
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, len.max(1) * 4, 0) };
+        assert_eq!(r, sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc");
+        Staged { host: p as *mut f32, len, pending: false }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        unsafe {
+            cudarc::driver::sys::cuMemFreeHost(self.host as *mut std::ffi::c_void);
+        }
+    }
 }
 
 /// What [`Program::tuned`] did.
@@ -768,6 +805,10 @@ impl Program {
             recording: None,
             #[cfg(feature = "cuda")]
             graph_cache: Vec::new(),
+            #[cfg(feature = "cuda")]
+            staged: Default::default(),
+            #[cfg(feature = "cuda")]
+            scratch: Default::default(),
         };
         p.args = p
             .program
@@ -1508,6 +1549,7 @@ impl Program {
                     .memcpy_dtoh(&slots[self.slot_of(t)].slice(0..n), &mut out)
                     .expect("download");
                 d.sync();
+                self.settled();
                 unpack_words(b.format, &out, b.len)
             }
             #[cfg(feature = "opencl")]
@@ -1540,6 +1582,7 @@ impl Program {
                 .expect("download");
         }
         d.sync();
+        self.settled();
         out
     }
 
@@ -1567,6 +1610,114 @@ impl Program {
         }
         .expect("upload");
         d.sync();
+    }
+
+    /// [`read_words`](Self::read_words) of several ranges with one wait
+    /// for the device: the copies are queued into page-locked scratch.
+    #[cfg(feature = "cuda")]
+    pub fn read_words_all(&self, rt: &Runtime, parts: &[(TensorId, std::ops::Range<usize>)]) -> Vec<Vec<f32>> {
+        let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) else {
+            panic!("read_words_all: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        let total: usize = parts.iter().map(|(_, r)| r.len()).sum();
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.as_ref().is_none_or(|s| s.len < total) {
+            *scratch = Some(Staged::new(d, total));
+        }
+        let st = scratch.as_ref().unwrap();
+        let mut at = 0;
+        for (t, range) in parts {
+            let s = self.slot_of(*t);
+            assert!(host[s].is_none(), "read_words of a host-mapped buffer");
+            assert!(range.end <= words(&self.program.buffers[self.buffer_index(*t)]));
+            if range.is_empty() {
+                continue;
+            }
+            let (src, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(st.host.add(at), range.len());
+                cudarc::driver::result::memcpy_dtoh_async(dst, src + (range.start * 4) as u64, d.stream.cu_stream())
+            }
+            .expect("download");
+            at += range.len();
+        }
+        d.sync();
+        self.settled();
+        let all = unsafe { std::slice::from_raw_parts(st.host as *const f32, total) };
+        let mut at = 0;
+        parts
+            .iter()
+            .map(|(_, r)| {
+                at += r.len();
+                all[at - r.len()..at].to_vec()
+            })
+            .collect()
+    }
+
+    /// [`write_words`](Self::write_words) of several ranges with one wait
+    /// for the device.
+    #[cfg(feature = "cuda")]
+    pub fn write_words_all(&self, rt: &Runtime, parts: &[(TensorId, usize, &[f32])]) {
+        let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) else {
+            panic!("write_words_all: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        for (t, offset, data) in parts {
+            let s = self.slot_of(*t);
+            assert!(host[s].is_none(), "write_words of a host-mapped buffer");
+            assert!(offset + data.len() <= words(&self.program.buffers[self.buffer_index(*t)]));
+            if data.is_empty() {
+                continue;
+            }
+            let (dst, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe { cudarc::driver::result::memcpy_htod_async(dst + (offset * 4) as u64, data, d.stream.cu_stream()) }
+                .expect("upload");
+        }
+        // `parts` is borrowed only for this call
+        d.sync();
+        self.settled();
+    }
+
+    /// Device-side copy of `len` storage words of `src`'s tensor `src_t`
+    /// from `src_at` to this program's tensor `dst` at `dst_at` (same
+    /// runtime; queued in order with the kernels, nothing is waited for).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_words(
+        &self,
+        rt: &Runtime,
+        dst: TensorId,
+        dst_at: usize,
+        src: &Program,
+        src_t: TensorId,
+        src_at: usize,
+        len: usize,
+    ) {
+        let (Runtime::Cuda(d), Storage::Cuda { slots: ds, host: dh, .. }, Storage::Cuda { slots: ss, host: sh, .. }) =
+            (rt, &self.storage, &src.storage)
+        else {
+            panic!("copy_words: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        let (a, b) = (self.slot_of(dst), src.slot_of(src_t));
+        assert!(dh[a].is_none() && sh[b].is_none(), "copy_words of a host-mapped buffer");
+        assert!(dst_at + len <= words(&self.program.buffers[self.buffer_index(dst)]));
+        assert!(src_at + len <= words(&src.program.buffers[src.buffer_index(src_t)]));
+        if len == 0 {
+            return;
+        }
+        let (dp, _a) = ds[a].device_ptr(&d.stream);
+        let (sp, _b) = ss[b].device_ptr(&d.stream);
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                dp + (dst_at * 4) as u64,
+                sp + (src_at * 4) as u64,
+                len * 4,
+                d.stream.cu_stream(),
+            )
+        }
+        .expect("dtod");
     }
 
     /// Storage words of `t`'s buffer.
@@ -1640,6 +1791,51 @@ impl Program {
             }
             #[allow(unreachable_patterns)]
             _ => panic!("program and runtime are on different backends"),
+        }
+    }
+
+    /// [`write`](Self::write) without the wait (CUDA; elsewhere it is
+    /// `write`): the upload is queued on the stream in order with the
+    /// kernels, from a page-locked copy of `data` the program keeps. A small
+    /// input written before every run (a token) then costs no round trip to
+    /// the device, which on a card shared with another process is a wait
+    /// for the next time slice.
+    pub fn write_queued(&self, rt: &Runtime, t: TensorId, data: &[f32]) {
+        #[cfg(feature = "cuda")]
+        if let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) {
+            use cudarc::driver::DevicePtr;
+            let b = &self.program.buffers[self.buffer_index(t)];
+            let want = if b.format.is_block() { words(b) } else { b.len };
+            assert_eq!(data.len(), want, "write length");
+            let s = self.slot_of(t);
+            assert!(host[s].is_none(), "write_queued of a host-mapped buffer");
+            let packed = pack_words(b.format, data);
+            let mut staged = self.staged.borrow_mut();
+            let st = staged.entry(s).or_insert_with(|| Staged::new(d, packed.len()));
+            assert_eq!(st.len, packed.len());
+            // the copy queued last may not have read the staging memory yet
+            if st.pending {
+                d.sync();
+            }
+            let (dst, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed.as_ptr(), st.host, packed.len());
+                let src = std::slice::from_raw_parts(st.host as *const f32, packed.len());
+                cudarc::driver::result::memcpy_htod_async(dst, src, d.stream.cu_stream())
+            }
+            .expect("upload");
+            st.pending = true;
+            return;
+        }
+        self.write(rt, t, data)
+    }
+
+    /// The stream was waited for: nothing queued by
+    /// [`write_queued`](Self::write_queued) is outstanding.
+    #[cfg(feature = "cuda")]
+    fn settled(&self) {
+        for st in self.staged.borrow_mut().values_mut() {
+            st.pending = false;
         }
     }
 

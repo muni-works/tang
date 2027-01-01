@@ -15,9 +15,14 @@
 //!   between decode runs (the other streams keep stepping), and its last few
 //!   tokens through the stream's lane;
 //! - more streams than lanes: `open` waits until a stream is dropped.
+//!
+//! A stream that was just answered is expected back with its next token; a
+//! run waits a moment for it ([`ServeOpts::gather`]), so streams that run at
+//! the same pace keep sharing runs instead of taking turns.
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tang_gpu::program::Runtime;
 
@@ -44,7 +49,25 @@ pub struct ServeOpts {
     /// Tokens per run of the prefill program (1 or less: none, a prompt goes
     /// in one token per run).
     pub chunk: usize,
+    /// How long after a run's answers went out the next run waits for the
+    /// streams it answered to come back with a token.
+    pub gather: Duration,
     pub step: StepOpts,
+}
+
+/// What a server has done so far.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServeStats {
+    /// Runs of the decode programs.
+    pub runs: usize,
+    /// Tokens those runs took, over all lanes (prompt tails included).
+    pub tokens: usize,
+    /// Runs of the prefill program.
+    pub chunks: usize,
+    /// Seconds in runs and their read-back.
+    pub busy: f64,
+    /// Seconds spent waiting for answered streams to come back.
+    pub gathering: f64,
 }
 
 impl ServeOpts {
@@ -54,7 +77,7 @@ impl ServeOpts {
         let max = max.max(1);
         let mut lanes: Vec<usize> = std::iter::successors(Some(1usize), |b| b.checked_mul(4)).take_while(|&b| b < max).collect();
         lanes.push(max);
-        Self { lanes, chunk: 32, step: StepOpts::default() }
+        Self { lanes, chunk: 32, gather: Duration::from_micros(1000), step: StepOpts::default() }
     }
 }
 
@@ -62,6 +85,7 @@ enum Msg {
     Open { tokens: Vec<usize>, greedy: bool, reply: Sender<Result<(u64, Next), String>> },
     Step { id: u64, tok: usize, reply: Sender<Result<Next, String>> },
     Close { id: u64 },
+    Stats { reply: Sender<ServeStats> },
 }
 
 /// The model, loaded. Dropping it and all its streams ends its thread and
@@ -111,8 +135,20 @@ impl SpinServer {
                 let mut tiers = vec![first];
                 tiers.extend(rest);
                 let _ = ready_tx.send(Ok(()));
-                Sched { rt, tiers, pre, cur: 0, streams: Vec::new(), waiting: VecDeque::new(), filling: None, next_id: 0 }
-                    .serve(rx);
+                Sched {
+                    rt,
+                    tiers,
+                    pre,
+                    cur: 0,
+                    streams: Vec::new(),
+                    waiting: VecDeque::new(),
+                    filling: None,
+                    next_id: 0,
+                    gather: opts.gather,
+                    answered: Instant::now(),
+                    stats: ServeStats::default(),
+                }
+                .serve(rx);
             })
             .map_err(|e| format!("spin-gpu thread: {e}"))?;
         match ready_rx.recv() {
@@ -140,6 +176,13 @@ impl SpinServer {
 
     pub fn config(&self) -> &SpinConfig {
         &self.cfg
+    }
+
+    /// Runs and tokens so far.
+    pub fn stats(&self) -> Result<ServeStats, String> {
+        let (reply, answer) = channel();
+        self.tx.send(Msg::Stats { reply }).map_err(|_| gone())?;
+        answer.recv().map_err(|_| gone())
     }
 
     /// Prefill `tokens` (non-empty) and return the stream plus what follows
@@ -193,6 +236,8 @@ struct Stream {
     /// Who waits for this stream's next answer.
     opener: Option<Sender<Result<(u64, Next), String>>>,
     stepper: Option<Sender<Result<Next, String>>>,
+    /// Answered by the last run and not heard from since.
+    due: bool,
 }
 
 struct Sched {
@@ -208,6 +253,10 @@ struct Sched {
     /// The stream whose prompt the prefill program holds.
     filling: Option<u64>,
     next_id: u64,
+    gather: Duration,
+    /// When the last run's answers went out.
+    answered: Instant,
+    stats: ServeStats,
 }
 
 impl Sched {
@@ -230,6 +279,19 @@ impl Sched {
                 idle = false;
                 self.take(msg);
             }
+            // streams answered by the last run are on their way back: give them a moment
+            let t0 = Instant::now();
+            while self.streams.iter().any(|s| s.due) && self.streams.iter().any(|s| s.want.is_some()) {
+                let Some(left) = (self.answered + self.gather).checked_duration_since(Instant::now()) else { break };
+                match rx.recv_timeout(left) {
+                    Ok(msg) => self.take(msg),
+                    Err(_) => break,
+                }
+            }
+            self.stats.gathering += t0.elapsed().as_secs_f64();
+            for s in &mut self.streams {
+                s.due = false;
+            }
             self.admit();
             self.fill();
             self.decode();
@@ -245,7 +307,7 @@ impl Sched {
         match msg {
             Msg::Open { .. } => self.waiting.push_back(msg),
             Msg::Step { id, tok, reply } => match self.streams.iter_mut().find(|s| s.id == id) {
-                Some(s) => (s.want, s.stepper) = (Some(tok), Some(reply)),
+                Some(s) => (s.want, s.stepper, s.due) = (Some(tok), Some(reply), false),
                 None => drop(reply.send(Err("step: no such stream".into()))),
             },
             Msg::Close { id } => {
@@ -255,6 +317,7 @@ impl Sched {
                 }
                 self.settle();
             }
+            Msg::Stats { reply } => drop(reply.send(self.stats)),
         }
     }
 
@@ -275,6 +338,7 @@ impl Sched {
                 want: None,
                 opener: Some(reply),
                 stepper: None,
+                due: false,
             });
             self.settle();
             let lane = self.streams.last().unwrap().lane;
@@ -293,8 +357,7 @@ impl Sched {
         for (lane, s) in self.streams.iter_mut().enumerate() {
             // a stream just admitted has no state yet (its lane may not exist in the old program)
             if s.lane < self.tiers[self.cur].b {
-                let state = self.tiers[self.cur].save(&self.rt, s.lane);
-                self.tiers[to].restore(&self.rt, lane, &state);
+                self.tiers[to].take(&self.rt, lane, &self.tiers[self.cur], s.lane);
             }
             s.lane = lane;
         }
@@ -316,14 +379,15 @@ impl Sched {
         let id = self.filling.unwrap();
         let s = self.streams.iter_mut().find(|s| s.id == id).unwrap();
         let ids: Vec<usize> = s.prompt.drain(..chunk).collect();
+        let t0 = Instant::now();
         pre.advance(&self.rt, &[Some(&ids)]);
+        self.stats.chunks += 1;
         if s.prompt.len() >= chunk {
             return;
         }
         // the chunks are in: the state moves to the stream's lane
         self.filling = None;
-        let state = pre.save(&self.rt, 0);
-        self.tiers[self.cur].restore(&self.rt, s.lane, &state);
+        self.tiers[self.cur].take(&self.rt, s.lane, pre, 0);
         if s.prompt.is_empty() {
             let next = if s.greedy {
                 Next::Token(pre.best(&self.rt)[0])
@@ -333,7 +397,9 @@ impl Sched {
                 Next::Logits(logits)
             };
             let _ = s.opener.take().unwrap().send(Ok((s.id, next)));
+            (s.due, self.answered) = (true, Instant::now());
         }
+        self.stats.busy += t0.elapsed().as_secs_f64();
     }
 
     /// One run of the decode program: every stream with a step waiting or
@@ -362,13 +428,18 @@ impl Sched {
             return;
         }
         let work: Vec<Option<&[usize]>> = (0..prog.b).map(|l| active[l].then(|| fed[l].as_slice())).collect();
+        let t0 = Instant::now();
         prog.advance(&self.rt, &work);
+        self.stats.runs += 1;
+        self.stats.tokens += active.iter().filter(|&&a| a).count();
         // answers: streams whose prompt is in, and streams that stepped
         let due = |s: &Stream| active[s.lane] && s.prompt.is_empty();
         let logits = self.streams.iter().any(|s| due(s) && !s.greedy).then(|| prog.logits(&self.rt));
         let best = self.streams.iter().any(|s| due(s) && s.greedy).then(|| prog.best(&self.rt));
         let vocab = prog.vocab;
+        self.stats.busy += t0.elapsed().as_secs_f64();
         for s in self.streams.iter_mut().filter(|s| due(s)) {
+            s.due = true;
             let next = match (&best, &logits) {
                 (Some(best), _) if s.greedy => Next::Token(best[s.lane]),
                 (_, Some(logits)) => Next::Logits(logits[s.lane * vocab..(s.lane + 1) * vocab].to_vec()),
@@ -380,6 +451,7 @@ impl Sched {
                 let _ = stepper.send(Ok(next));
             }
         }
+        self.answered = Instant::now();
     }
 }
 
