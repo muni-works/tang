@@ -13,6 +13,7 @@ members = [
     "crates/tang-safetensors",
     "crates/tang-hub",
     "crates/tang-bench",
+    "crates/tang-spin",
     "crates/tang-site-wasm",
     "crates/tang-derive-wasm",
     "crates/tang-expr",
@@ -87,6 +88,7 @@ tang-3dgs = { version = "0.1", path = "crates/tang-3dgs" }
 tang-holo = { version = "0.1", path = "crates/tang-holo" }
 tang-sheffer = { version = "0.1", path = "crates/tang-sheffer" }
 tang-llm = { version = "0.1", path = "crates/tang-llm" }
+tang-spin = { version = "0.1", path = "crates/tang-spin" }
 tang-otel = { version = "0.1", path = "crates/tang-otel" }
 cram-codec = { version = "0.1", path = "crates/cram-codec" }
 # cram-codec `container` arms (all MIT / Apache-2.0 / BSD)
