@@ -408,21 +408,9 @@ pub mod ir_gpu {
             .collect()
     }
 
-    /// `[q_len, kv_len]` additive causal mask from coordinates: query `i`
-    /// (at position `kv_len - q_len + i`) sees keys `j` up to that position.
-    pub fn causal_mask_graph(g: &mut TensorGraph, q_len: usize, kv_len: usize) -> TensorId {
-        let i = g.iota(&[q_len, kv_len], 0);
-        let j = g.iota(&[q_len, kv_len], 1);
-        let start = (kv_len - q_len) as f64;
-        g.map(&[i, j], |v| {
-            let above = v[1] - v[0] - ExprId::from_f64(start); // > 0 when j > start + i
-            tang_expr::with_graph(|eg| {
-                let neg = eg.lit(-1e30);
-                eg.select(above, neg, ExprId::ZERO)
-            })
-        })
-        .unwrap()
-    }
+    /// `[q_len, kv_len]` additive causal mask from coordinates (`tang-spin`'s,
+    /// whose step graph uses it).
+    pub use tang_spin::graph::causal_mask_graph;
 
     /// Single-head causal `softmax(q·kᵀ/√d + mask)·v`, written naively,
     /// mask built in-graph. Inputs: q `[n,d]`, k `[n,d]`, v `[n,dv]`.

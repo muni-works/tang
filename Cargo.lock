@@ -6474,6 +6474,7 @@ dependencies = [
  "tang-llm",
  "tang-moe",
  "tang-otel",
+ "tang-spin",
  "tang-tensor",
  "tang-train",
  "tokenizers",
@@ -6753,6 +6754,17 @@ dependencies = [
  "approx",
  "tang",
  "tang-la",
+]
+
+[[package]]
+name = "tang-spin"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tang",
+ "tang-compile",
+ "tang-expr",
+ "tang-gpu",
 ]
 
 [[package]]

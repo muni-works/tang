@@ -50,7 +50,7 @@ default = []
 metal = ["dep:metal"]
 # CUDA backend of tang-gpu's program runner for `TensorGraph::to_cuda`
 # programs (cudarc, dynamic loading of libcuda/libnvrtc at run time).
-cuda = ["tang-gpu/cuda"]
+cuda = ["tang-gpu/cuda", "tang-spin/cuda"]
 # ds_multi_gpu collectives on device buffers (tang-moe NCCL; libnccl loaded at run time)
 nccl = ["cuda", "dep:tang-moe", "tang-moe/nccl"]
 # Vulkan decode kernels as GLSL -> SPIR-V (shaderc, built from source).
@@ -123,6 +123,8 @@ tang-expr   = { workspace = true }
 tang-compile = { workspace = true }
 tang-gpu    = { workspace = true }
 tang-train  = { workspace = true }
+# the spin model's graph pieces and step programs (`spin4_v2`)
+tang-spin   = { workspace = true }
 tang-tensor = { workspace = true }
 tang-infer  = { workspace = true }
 metal       = { version = "0.33", optional = true }
