@@ -263,3 +263,67 @@ impl CudaDevice {
         self.stream.synchronize().expect("cuda sync");
     }
 }
+
+thread_local! {
+    /// One cuBLAS handle per context, made at the first `sgemm`.
+    static BLAS: RefCell<HashMap<usize, cudarc::cublas::sys::cublasHandle_t>> = RefCell::new(HashMap::new());
+}
+
+/// A kernel whose source is a `// cublas-gemm:` call
+/// (`tang_compile`'s `gemm_patch`): `[n, m, k, opY, opX, readY, readX,
+/// ldY, ldX]`, or `None` for an ordinary kernel.
+pub(crate) fn gemm_call(source: &str) -> Option<[usize; 9]> {
+    let line = source.strip_prefix("// cublas-gemm: ")?.lines().next()?;
+    let v: Vec<usize> = line.split(' ').map(|x| x.parse().expect("cublas-gemm header")).collect();
+    Some(v.try_into().expect("cublas-gemm header: nine numbers"))
+}
+
+/// Column-major `O(n×m) = op(Y)·op(X)` on `stream` (f32; with
+/// `TANG_CUBLAS_TF32=1` the products run on tensor cores with 10-bit
+/// mantissas).
+///
+/// # Safety
+/// The pointers are live device buffers of at least the sizes the call implies.
+pub(crate) unsafe fn sgemm(
+    stream: &std::sync::Arc<CudaStream>,
+    call: [usize; 9],
+    y: cudarc::driver::sys::CUdeviceptr,
+    x: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    use cudarc::cublas::{result, sys};
+    let [n, m, k, op_y, op_x, _, _, ld_y, ld_x] = call;
+    let key = std::sync::Arc::as_ptr(stream.context()) as usize;
+    let handle = BLAS.with(|b| {
+        *b.borrow_mut().entry(key).or_insert_with(|| {
+            let h = result::create_handle().expect("TANG_CUBLAS=1 needs libcublas");
+            if std::env::var("TANG_CUBLAS_TF32").ok().as_deref() == Some("1") {
+                sys::cublasSetMathMode(h, sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH);
+            }
+            h
+        })
+    });
+    let op = |t: usize| match t {
+        0 => sys::cublasOperation_t::CUBLAS_OP_N,
+        _ => sys::cublasOperation_t::CUBLAS_OP_T,
+    };
+    let (one, zero) = (1.0f32, 0.0f32);
+    result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
+    result::sgemm(
+        handle,
+        op(op_y),
+        op(op_x),
+        n as i32,
+        m as i32,
+        k as i32,
+        &one,
+        y as *const f32,
+        ld_y as i32,
+        x as *const f32,
+        ld_x as i32,
+        &zero,
+        out as *mut f32,
+        n as i32,
+    )
+    .expect("cublas sgemm");
+}

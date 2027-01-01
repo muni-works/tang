@@ -545,6 +545,141 @@ impl TensorGraph {
         Some(s)
     }
 
+    /// `TANG_CUBLAS=1`: a kernel that is one plain f32 matrix product
+    /// (`out[A…, B…] = Σ_R x[A…, R…]·y[B…, R…]`, every operand a whole
+    /// buffer with its reduce dims leading or trailing) is handed to
+    /// cuBLAS `sgemm` by the runtime. The kernel's source becomes a stub
+    /// whose first line is the call:
+    /// `// cublas-gemm: n m k opY opX readY readX ldY ldX`, the column-major
+    /// product `O'(n×m) = op(Y)·op(X)` (ops 0 = N, 1 = T; reads index
+    /// `kernel.reads`). About 3x the tiled kernel on a 3090 for the
+    /// feed-forward shapes (21.8 against 7.5 TFLOPS). The sums are the
+    /// same terms in another order. Opt-in: the runtime needs libcublas,
+    /// and a megakernel cannot hold these stages.
+    pub(crate) fn gemm_patch(&self, program: &mut WgslProgram) {
+        if std::env::var("TANG_CUBLAS").ok().as_deref() != Some("1") {
+            return;
+        }
+        let debug = std::env::var_os("TANG_CUBLAS_DEBUG").is_some();
+        let mut hits = 0usize;
+        for k in &mut program.kernels {
+            let Some(call) = self.gemm_call(k.node.index(), &k.reads, !k.writes.is_empty()) else {
+                continue;
+            };
+            k.source = format!("// cublas-gemm: {call}\nextern \"C\" __global__ void main0() {{}}\n");
+            k.workgroup_size = 1;
+            k.count = 1;
+            hits += 1;
+        }
+        if debug {
+            eprintln!("cublas: {hits} of {} kernels are sgemm calls", program.kernels.len());
+        }
+    }
+
+    /// The `sgemm` call of kernel `root` (see [`gemm_patch`](Self::gemm_patch)), if it is one.
+    fn gemm_call(&self, root: usize, reads: &[TensorId], side_writes: bool) -> Option<String> {
+        use super::{Format, MonoidKind};
+        use tang_expr::Node;
+        let c = self.comp_at(root)?;
+        let node = &self.nodes[root];
+        if side_writes
+            || node.inline
+            || node.host.is_some()
+            || node.precision.storage != Format::F32
+            || c.tuple != 0
+            || c.width() != 1
+            || c.red.is_empty()
+            || c.monoid.as_ref().map(|m| m.kind()) != Some(MonoidKind::Sum)
+        {
+            return None;
+        }
+        // body: x_i · x_j (any other arg is dead: a differentiated weight)
+        let n = c.body.nodes_slice();
+        let Node::Mul(a, b) = n[c.body_outs[0].index() as usize] else { return None };
+        let (Node::Var(a), Node::Var(b)) = (n[a.index() as usize], n[b.index() as usize]) else {
+            return None;
+        };
+        if a == b {
+            return None;
+        }
+        let kp = c.points().len();
+        let sizes: Vec<usize> = c
+            .points()
+            .iter()
+            .chain(&c.red)
+            .map(|d| d.fixed())
+            .collect::<Option<_>>()?;
+        // per operand: (space dims of size > 1 in buffer order, storage)
+        let mut ops: Vec<(Vec<usize>, TensorId)> = Vec::new();
+        for arg in [a, b].map(|v| &c.args[v as usize]) {
+            if arg.view.guard || arg.view.gather.is_some() {
+                return None;
+            }
+            let st = self.storage(arg.src);
+            let sn = &self.nodes[st.index()];
+            if sn.inline || sn.host.is_some() || sn.precision.storage != Format::F32 || !reads.contains(&st) {
+                return None;
+            }
+            let shape: Vec<usize> = self.shape(arg.src).iter().map(|d| d.fixed()).collect::<Option<_>>()?;
+            let mut dims = Vec::new();
+            for (f, &extent) in arg.view.forms.iter().zip(&shape) {
+                let used: Vec<usize> = (0..f.coefs.len()).filter(|&d| f.coefs[d] != 0).collect();
+                match used[..] {
+                    [] if extent == 1 && f.offset == 0 => {}
+                    [d] if f.coefs[d] == 1 && f.offset == 0 && sizes[d] == extent => {
+                        if extent > 1 {
+                            dims.push(d);
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            ops.push((dims, st));
+        }
+        if reads.iter().any(|r| !ops.iter().any(|o| o.1 == *r)) {
+            return None;
+        }
+        let reds: Vec<usize> = (kp..sizes.len()).filter(|&d| sizes[d] > 1).collect();
+        let outs: Vec<usize> = (0..kp).filter(|&d| sizes[d] > 1).collect();
+        if reds.is_empty() {
+            return None;
+        }
+        // (point dims, rows first) of an operand whose buffer is
+        // [points…, reds…] or [reds…, points…], both ascending
+        let split = |dims: &[usize]| -> Option<(Vec<usize>, bool)> {
+            let pts: Vec<usize> = dims.iter().copied().filter(|&d| d < kp).collect();
+            if pts.is_empty() || pts.windows(2).any(|w| w[0] >= w[1]) {
+                return None;
+            }
+            let rows_first = dims[0] < kp;
+            let want: Vec<usize> = if rows_first {
+                pts.iter().chain(&reds).copied().collect()
+            } else {
+                reds.iter().chain(&pts).copied().collect()
+            };
+            (dims == want).then_some((pts, rows_first))
+        };
+        let (p0, r0) = split(&ops[0].0)?;
+        let (p1, r1) = split(&ops[1].0)?;
+        // X holds the leading out dims, Y the trailing ones
+        let (x, y) = if p0[0] < p1[0] { (0, 1) } else { (1, 0) };
+        let (px, py) = if x == 0 { (&p0, &p1) } else { (&p1, &p0) };
+        let (rx, ry) = if x == 0 { (r0, r1) } else { (r1, r0) };
+        if px.iter().chain(py.iter()).copied().collect::<Vec<_>>() != outs {
+            return None;
+        }
+        let prod = |ds: &[usize]| ds.iter().map(|&d| sizes[d]).product::<usize>();
+        let (m, nn, kk) = (prod(px), prod(py), prod(&reds));
+        // small products stay kernels: a cuBLAS call has its own overhead
+        if m * nn * kk < 1 << 24 {
+            return None;
+        }
+        let read = |o: usize| reads.iter().position(|r| *r == ops[o].1).unwrap();
+        let (op_y, ld_y) = if ry { (1, kk) } else { (0, nn) };
+        let (op_x, ld_x) = if rx { (0, kk) } else { (1, m) };
+        Some(format!("{nn} {m} {kk} {op_y} {op_x} {} {} {ld_y} {ld_x}", read(y), read(x)))
+    }
+
     /// Native pointwise map lowering plus horizontal fusion: eligible
     /// transpiled map kernels become direct CUDA map kernels, and
     /// independent maps with the same point dims that can share one launch
@@ -3086,6 +3221,7 @@ impl TensorGraph {
             let mut program = self.to_cuda_variant_scheduled(outputs, None);
             self.index_add_patch(&mut program);
             self.block_scan_patch(&mut program);
+            self.gemm_patch(&mut program);
             return self.fuse_cuda_maps(program).canonical();
         }
         let mut nested = self.clone();
@@ -3118,6 +3254,7 @@ impl TensorGraph {
                 if patched == active.len() {
                     fused.index_add_patch(&mut program);
                     fused.block_scan_patch(&mut program);
+                    fused.gemm_patch(&mut program);
                     return fused.fuse_cuda_maps(program).canonical();
                 }
                 // Re-schedule with only the plans that succeeded so no
@@ -3132,6 +3269,7 @@ impl TensorGraph {
         let mut program = nested.to_cuda_variant_scheduled(outputs, variant);
         nested.index_add_patch(&mut program);
         nested.block_scan_patch(&mut program);
+        nested.gemm_patch(&mut program);
         nested.fuse_cuda_maps(program).canonical()
     }
 

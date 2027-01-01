@@ -2587,10 +2587,15 @@ impl TensorGraph {
         let is_output = |i: usize| outputs.iter().any(|o| o.n() == i);
         let n = self.nodes.len();
         let mut consumer_space = vec![0usize; n];
+        // read by a plain product that is an sgemm call (TANG_CUBLAS=1):
+        // its operands are whole buffers, so they stay materialized
+        let mut gemm_operand = vec![false; n];
         for i in (0..n).filter(|&i| live[i]) {
             if let Some(c) = self.comp_at(i) {
+                let gemm = self.cublas_product(i);
                 for a in &c.args {
                     consumer_space[a.src.n()] = numel(&c.space());
+                    gemm_operand[a.src.n()] |= gemm;
                 }
             }
         }
@@ -2655,6 +2660,8 @@ impl TensorGraph {
                 && !is_output(i)
                 && !reshaped[i]
                 && !scan_input[i]
+                && !gemm_operand[i]
+                && !self.cublas_product(i)
                 && (c.monoid.is_none() || consumer_reduces[i])
                 && consumer_space[i] <= factor * numel(c.points())
             {
@@ -3369,6 +3376,10 @@ impl TensorGraph {
             if c.red.len() < 2 || c.tuple > 1 {
                 continue;
             }
+            // a plain product is one sgemm call over all its reduce dims
+            if self.cublas_product(i) {
+                continue;
+            }
             let reds: Option<Vec<usize>> = c.red.iter().map(|d| d.fixed()).collect();
             let Some(reds) = reds else { continue };
             // the smallest reduce dim, if small
@@ -3925,6 +3936,60 @@ impl TensorGraph {
         out
     }
 
+    /// With `TANG_CUBLAS=1`: comp `i` is a sum of products of two plain
+    /// picked reads, large enough that the CUDA lowering hands it to
+    /// `sgemm` (`gemm_patch`). The passes that would fold it into a wider
+    /// kernel (sibling tuples, a split over a small reduce dim) leave it
+    /// alone.
+    pub(crate) fn cublas_product(&self, i: usize) -> bool {
+        use tang_expr::Node;
+        if std::env::var("TANG_CUBLAS").ok().as_deref() != Some("1") {
+            return false;
+        }
+        let Some(c) = self.comp_at(i) else { return false };
+        if c.tuple != 0
+            || c.width() != 1
+            || c.red.is_empty()
+            || c.monoid.as_ref().map(|m| m.kind()) != Some(MonoidKind::Sum)
+        {
+            return false;
+        }
+        // x_i · x_j; other args (a differentiated weight) are dead
+        let n = c.body.nodes_slice();
+        let Node::Mul(a, b) = n[c.body_outs[0].index() as usize] else { return false };
+        let (Node::Var(a), Node::Var(b)) = (n[a.index() as usize], n[b.index() as usize]) else {
+            return false;
+        };
+        if a == b {
+            return false;
+        }
+        let unit = |f: &Form| {
+            f.offset == 0 && f.coefs.iter().all(|&c| c == 0 || c == 1) && f.coefs.iter().filter(|&&c| c == 1).count() <= 1
+        };
+        if ![a, b].iter().all(|&v| {
+            let arg = &c.args[v as usize];
+            !arg.view.guard && arg.view.gather.is_none() && arg.view.forms.iter().all(unit)
+        }) {
+            return false;
+        }
+        // one matrix product: every out dim indexes one operand, every
+        // reduce dim both (a dim shared by the operands and the output
+        // would be a batch of products, which stays a kernel)
+        let kp = c.points().len();
+        let reads = |v: u16, d: usize| c.args[v as usize].view.forms.iter().any(|f| f.coefs[d] == 1);
+        let sizes: Option<Vec<usize>> = c.out.iter().chain(&c.red).map(|d| d.fixed()).collect();
+        let Some(sizes) = sizes else { return false };
+        let one_product = (0..sizes.len()).filter(|&d| sizes[d] > 1).all(|d| {
+            let (ra, rb) = (reads(a, d), reads(b, d));
+            if d < kp {
+                ra != rb
+            } else {
+                ra && rb
+            }
+        });
+        one_product && sizes.iter().product::<usize>() >= 1 << 24
+    }
+
     /// Sibling reductions — the same points, reduce dims and monoid,
     /// each one value per point, read by exactly the same consumers —
     /// become one comp producing all of them (the product monoid, one
@@ -3971,6 +4036,10 @@ impl TensorGraph {
             let Some(c) = self.comp_at(i) else { continue };
             let Some(m) = &c.monoid else { continue };
             if c.tuple != 0 || c.width() != 1 || c.has_gather() {
+                continue;
+            }
+            // a plain product is one sgemm call by itself (TANG_CUBLAS=1)
+            if self.cublas_product(i) {
                 continue;
             }
             let readers = &consumers[i];

@@ -1422,6 +1422,22 @@ impl Program {
         let Storage::Cuda { host, .. } = &self.storage else {
             unreachable!()
         };
+        if let Some(call) = crate::cuda::gemm_call(&k.source) {
+            use cudarc::driver::DevicePtr;
+            // reads, then the output
+            let args = &self.args[i];
+            let at = |s: usize| match &host[s] {
+                Some(h) => (h.dev, None),
+                None => {
+                    let (p, guard) = slots[s].device_ptr(stream);
+                    (p, Some(guard))
+                }
+            };
+            let (y, x, out) = (at(args[call[5]]), at(args[call[6]]), at(args[args.len() - 1]));
+            // SAFETY: the planner sized these buffers for this product
+            unsafe { crate::cuda::sgemm(stream, call, y.0, x.0, out.0) };
+            return;
+        }
         let mut launch = stream.launch_builder(&functions[i]);
         for &s in &self.args[i] {
             match &host[s] {
