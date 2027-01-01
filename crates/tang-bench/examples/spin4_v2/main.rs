@@ -9,6 +9,8 @@
 //! Writes `$LM_OUT/text_<tag>_<seed>.json` (default /tmp/opencode/threads3/text).
 //! `LM_TOKENS=<dir> LM_VOCAB=<n>`: token shards in place of bytes (tokens.rs).
 //! `LM_CHAT=<dir>` with them: the chat stage from `LM_INIT` (chat.rs).
+//! `LM_SAVE_EVERY=<n>`, `LM_RESUME=<file>`, `LM_EVAL_EVERY=<n>`: checkpoints
+//! inside one run and a run continued from one (ckpt.rs).
 //!
 //! `cargo run --release -p tang-bench --features cuda --example spin_lm_gpu`
 //!
@@ -24,6 +26,7 @@ mod ngram;
 mod tasks;
 mod tokens;
 mod chat;
+mod ckpt;
 use ir::{input_index, lm_forward, lm_train, ns_residual, spin_extras, Arch, Init, LmDims, LmGraph, SpinOpts};
 use tang_compile::tensor::{numel, Op, TensorGraph, TensorId};
 use tang_gpu::program::{Program, Runtime};
@@ -1115,8 +1118,13 @@ fn train(cfg: &Cfg) {
     // interpreter (from the `LM_LOAD` weights when given), then stop
     let train_exact = std::env::var("LM_TRAIN_EXACT").is_ok();
     // `LM_INIT=path`: start training from weights written by `LM_SAVE`
-    let init = match std::env::var("LM_INIT").or_else(|_| std::env::var("LM_LOAD")) {
-        Ok(p) if train_exact || std::env::var("LM_INIT").is_ok() => {
+    // `LM_RESUME=path`: continue a run from its last checkpoint (ckpt.rs)
+    let resume = ckpt::Resume::from_env(&init.iter().map(|p| p.len()).collect::<Vec<_>>());
+    let start = resume.as_ref().map_or(0, |r| r.step);
+    let every = ckpt::Every::from_env();
+    let from = std::env::var("LM_RESUME").or_else(|_| std::env::var("LM_INIT"));
+    let init = match from.clone().or_else(|_| std::env::var("LM_LOAD")) {
+        Ok(p) if train_exact || from.is_ok() => {
             let bytes = std::fs::read(p).unwrap();
             let mut vals = bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64);
             init.iter().map(|v| vals.by_ref().take(v.len()).collect()).collect()
@@ -1152,7 +1160,7 @@ fn train(cfg: &Cfg) {
     let settle_in = lm.settle_count.map(|t| input(&prog, t));
     // settle rounds come from their own generator: data order stays the same as every other model's
     let settle_c = ir::settle_cfg();
-    let mut settle_rng = Rng::new(5000 + cfg.seed);
+    let mut settle_rng = Rng::new(5000 + cfg.seed + 7919 * start as u64);
     let mut settle_r = vec![0.0f32; batch];
     // each updated tensor and the input it replaces: [p, m, v] per weight
     let n = step.states.len();
@@ -1170,6 +1178,13 @@ fn train(cfg: &Cfg) {
         .map(|(src, new)| (input(&prog, src), new))
         .collect();
 
+    if let Some(r) = &resume {
+        assert!(start <= steps, "checkpoint at step {start}, LM_STEPS {steps}");
+        for (i, s) in step.states.iter().enumerate() {
+            prog.write(&rt, input(&prog, s.m), &r.m[i]);
+            prog.write(&rt, input(&prog, s.v), &r.v[i]);
+        }
+    }
     let prof_n: usize = env_or("LM_PROFILE", 0);
     let prof_at: usize = env_or("LM_PROFILE_AT", 20);
     let mut prof = (prof_n > 0).then(|| Profile {
@@ -1182,13 +1197,14 @@ fn train(cfg: &Cfg) {
     });
     #[cfg(feature = "otel")]
     let _otel = (prof_n > 0).then(|| tang_bench::otel_init("spin4_v2")).flatten();
-    let mut rng = Rng::new(900 + cfg.seed);
+    // a resumed run draws from a generator of its own: no window replayed
+    let mut rng = Rng::new(900 + cfg.seed + 7919 * start as u64);
     let fixed_batch = std::env::var("LM_FIXED_BATCH").is_ok();
     let t0 = Instant::now();
     let mut running = 0.0f64;
     let (mut x, mut y) = (vec![0.0f32; batch * ctx], vec![0.0f32; batch * ctx]);
     let mut stop = vec![0.0f32; batch];
-    for s in 0..steps {
+    for s in start..steps {
         let cos = 0.5 * (1.0 + (std::f64::consts::PI * s as f64 / steps as f64).cos());
         let warm = if warmup > 0 {
             ((s + 1) as f64 / warmup as f64).min(1.0)
@@ -1316,11 +1332,23 @@ fn train(cfg: &Cfg) {
             );
             running = 0.0;
         }
+        if every.save_due(s + 1, steps) {
+            let read = |pick: fn(&tang_bench::ir_model::ParamState) -> TensorId| -> Vec<Vec<f32>> {
+                step.states.iter().map(|s| prog.read(&rt, input(&prog, pick(s)))).collect()
+            };
+            every.save(cfg, s + 1, &read(|s| s.p), &read(|s| s.m), &read(|s| s.v));
+        }
+        if let Some(t) = toks.as_ref().filter(|_| every.eval_due(s + 1, steps)) {
+            let params: Vec<Vec<f64>> =
+                step.states.iter().map(|s| to_f64(&prog.read(&rt, input(&prog, s.p)))).collect();
+            every.eval(&rt, cfg, &params, chat.as_ref(), t, ctx, s + 1);
+        }
     }
     rt.sync();
     let train_seconds = t0.elapsed().as_secs_f64();
-    let rate = steps as f64 / train_seconds;
-    println!("trained {steps} steps in {train_seconds:.1}s: {rate:.1} steps/s");
+    let rate = (steps - start) as f64 / train_seconds;
+    let steps_run = steps - start;
+    println!("trained {steps_run} steps in {train_seconds:.1}s: {rate:.1} steps/s");
     if std::env::var("LM_TRAIN_ONLY").is_ok() {
         return;
     }
