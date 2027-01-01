@@ -265,9 +265,15 @@ impl CudaDevice {
 }
 
 thread_local! {
-    /// One cuBLAS handle per context, made at the first `sgemm`.
-    static BLAS: RefCell<HashMap<usize, cudarc::cublas::sys::cublasHandle_t>> = RefCell::new(HashMap::new());
+    /// One cuBLAS handle per context and the workspace it computes in,
+    /// made at the first `sgemm`.
+    static BLAS: RefCell<HashMap<usize, (cudarc::cublas::sys::cublasHandle_t, cudarc::driver::CudaSlice<u8>)>> =
+        RefCell::new(HashMap::new());
 }
+
+/// Bytes of the workspace every cuBLAS call of a context computes in (the
+/// size cuBLAS documents for its own pool on its largest architectures).
+const BLAS_WORKSPACE: usize = 32 << 20;
 
 /// A kernel whose source is a `// cublas-gemm:` call
 /// (`tang_compile`'s `gemm_patch`): `[n, m, k, opY, opX, readY, readX,
@@ -317,13 +323,12 @@ pub(crate) unsafe fn sgemm_batched(
     use cudarc::cublas::{result, sys};
     use cudarc::driver::DevicePtr;
     let [rows, cols, k, op_a, op_b, _, _, ld_a, ld_b, ld_o, nb] = call;
-    let handle = blas_handle(stream);
+    let handle = blas_on(stream);
     let op = |t: usize| match t {
         0 => sys::cublasOperation_t::CUBLAS_OP_N,
         _ => sys::cublasOperation_t::CUBLAS_OP_T,
     };
     let (one, zero) = (1.0f32, 0.0f32);
-    result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
     let key = (source.as_ptr() as usize, source.len(), a, b, out);
     batched_tables(stream, source, nb, offs, a, b, out);
     TABLES.with(|t| {
@@ -393,20 +398,47 @@ pub(crate) fn blas_prepare(
     }
 }
 
-/// The context's cuBLAS handle, made at the first product.
-fn blas_handle(stream: &std::sync::Arc<CudaStream>) -> cudarc::cublas::sys::cublasHandle_t {
+/// The context's cuBLAS handle and its workspace, made at the first product.
+fn blas_handle(stream: &std::sync::Arc<CudaStream>) -> (cudarc::cublas::sys::cublasHandle_t, u64) {
     use cudarc::cublas::{result, sys};
+    use cudarc::driver::DevicePtr;
     let key = std::sync::Arc::as_ptr(stream.context()) as usize;
     BLAS.with(|b| {
-        *b.borrow_mut().entry(key).or_insert_with(|| {
+        let mut b = b.borrow_mut();
+        let (h, ws) = b.entry(key).or_insert_with(|| {
             let h = result::create_handle().expect("TANG_CUBLAS=1 needs libcublas");
             if std::env::var("TANG_CUBLAS_TF32").ok().as_deref() == Some("1") {
                 // SAFETY: a live handle
                 unsafe { sys::cublasSetMathMode(h, sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH) };
             }
-            h
-        })
+            (h, stream.alloc_zeros::<u8>(BLAS_WORKSPACE).expect("cublas workspace"))
+        });
+        let (p, _guard) = ws.device_ptr(stream);
+        assert_eq!(p % 256, 0, "cublas workspace alignment");
+        (*h, p)
     })
+}
+
+/// The context's handle set to run on `stream` in the context's own
+/// workspace. `cublasSetStream` puts a handle back on cuBLAS's default
+/// workspace pool, so the workspace is set again after it, every call.
+/// Without one, a call recorded in a stream capture takes its scratch
+/// memory from that pool at record time; replays of calls recorded on
+/// different streams then run at once in the same memory (seen as
+/// CUDA_ERROR_ILLEGAL_ADDRESS, Xid 31, some hundreds of steps in). A
+/// workspace of the caller's is what cuBLAS documents for captures; it is
+/// one buffer, so calls that may run at once must not share it: a capture
+/// records every cuBLAS kernel on one stream (`Program::launch_dag`).
+fn blas_on(stream: &std::sync::Arc<CudaStream>) -> cudarc::cublas::sys::cublasHandle_t {
+    use cudarc::cublas::{result, sys};
+    let (handle, workspace) = blas_handle(stream);
+    // SAFETY: a live handle, a live stream and a live device buffer of that size
+    let status = unsafe {
+        result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
+        sys::cublasSetWorkspace_v2(handle, workspace as *mut core::ffi::c_void, BLAS_WORKSPACE)
+    };
+    assert_eq!(status, sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublas workspace");
+    handle
 }
 
 /// Column-major `O(n×m) = op(Y)·op(X)` on `stream` (f32; with
@@ -424,13 +456,12 @@ pub(crate) unsafe fn sgemm(
 ) {
     use cudarc::cublas::{result, sys};
     let [n, m, k, op_y, op_x, _, _, ld_y, ld_x] = call;
-    let handle = blas_handle(stream);
+    let handle = blas_on(stream);
     let op = |t: usize| match t {
         0 => sys::cublasOperation_t::CUBLAS_OP_N,
         _ => sys::cublasOperation_t::CUBLAS_OP_T,
     };
     let (one, zero) = (1.0f32, 0.0f32);
-    result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
     result::sgemm(
         handle,
         op(op_y),

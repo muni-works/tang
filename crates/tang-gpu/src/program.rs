@@ -1375,6 +1375,9 @@ impl Program {
                     .min_by_key(|&s| tail[s].map_or(-1, |t| t as i64))
                     .unwrap()
             });
+            // cuBLAS kernels share one workspace (`cuda::blas_on`): all on
+            // the device's stream, so a replay never runs two at once
+            let s = if self.program.kernels[self.order[k]].source.starts_with("// cublas-gemm") { 0 } else { s };
             on[k] = s;
             tail[s] = Some(k);
         }
