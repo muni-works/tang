@@ -24,6 +24,8 @@ pub struct Sample {
     x: Vec<f32>,
     y: Vec<f32>,
     m: Vec<f32>,
+    /// `brk`: bytes back to the bracket a closer matches (0: none in the window)
+    d: Vec<u32>,
 }
 
 fn unif(rng: &mut Rng) -> f64 {
@@ -140,6 +142,7 @@ const S3: [[usize; 3]; 6] = [[0, 1, 2], [1, 0, 2], [0, 2, 1], [1, 2, 0], [2, 0, 
 
 fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
     let (mut x, mut y, mut m) = (vec![0.0f32; len], vec![0.0f32; len], vec![0.0f32; len]);
+    let mut d = vec![0u32; len];
     match task {
         "ff" => {
             let mut last = 0;
@@ -204,13 +207,18 @@ fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
                 }
             };
             let mut depth = 0i32;
+            let mut open = Vec::new();
             for i in 0..len {
                 x[i] = code[at + i] as f32;
                 match kind[at + i] {
-                    1 => depth += 1,
+                    1 => {
+                        depth += 1;
+                        open.push(i);
+                    }
                     2 => {
                         y[i] = depth.clamp(0, 15) as f32;
                         m[i] = 1.0;
+                        d[i] = open.pop().map_or(0, |o| (i - o) as u32);
                         depth = (depth - 1).max(0);
                     }
                     _ => {}
@@ -219,7 +227,7 @@ fn sample(task: &str, rng: &mut Rng, len: usize, p: f64) -> Sample {
         }
         _ => panic!("TASK=ff|z5|s3|brk"),
     }
-    Sample { x, y, m }
+    Sample { x, y, m, d }
 }
 
 /// A forward program at one (batch, length) whose weights can be reloaded.
@@ -254,6 +262,10 @@ impl Evaler {
             self.prog.input(input_index(&self.lm.graph, self.lm.targets)),
         );
         let (mut right, mut total, mut sum, mut bad) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        // TASK_BREAK=1: (right, total) by target class, by log2 of the bytes back to the
+        // matching bracket, and by eighth of the window
+        let split = std::env::var_os("TASK_BREAK").is_some();
+        let mut parts = [vec![(0u64, 0u64); 16], vec![(0u64, 0u64); 16], vec![(0u64, 0u64); 8]];
         for chunk in set.chunks(b) {
             let (mut x, mut y) = (vec![0.0f32; b * t], vec![0.0f32; b * t]);
             for (i, s) in chunk.iter().enumerate() {
@@ -276,10 +288,34 @@ impl Evaler {
                         continue;
                     }
                     sum += v;
-                    if v < std::f64::consts::LN_2 {
+                    let ok = v < std::f64::consts::LN_2;
+                    if ok {
                         right += 1.0;
                     }
+                    if split {
+                        let dist = s.d[k];
+                        let at = [
+                            (s.y[k] as usize).min(15),
+                            if dist == 0 { 15 } else { (dist.ilog2() as usize).min(14) },
+                            k * 8 / t,
+                        ];
+                        for (p, a) in parts.iter_mut().zip(at) {
+                            p[a].0 += ok as u64;
+                            p[a].1 += 1;
+                        }
+                    }
                 }
+            }
+        }
+        if split {
+            for (name, p) in ["class", "log2 back", "eighth"].iter().zip(&parts) {
+                let row: Vec<String> = p
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.1 > 0)
+                    .map(|(i, c)| format!("{i}: {:.3} ({})", c.0 as f64 / c.1 as f64, c.1))
+                    .collect();
+                println!("split len {t} by {name}: {}", row.join(", "));
             }
         }
         (right / total.max(1.0), sum / total.max(1.0), bad)
