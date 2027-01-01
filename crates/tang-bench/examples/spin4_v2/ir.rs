@@ -1690,6 +1690,15 @@ fn lm_forward_raw(dims: &LmDims) -> (LmGraph, Vec<TensorId>) {
     let logits = match born {
         None => {
             let logits = linear_nt(&mut g, h, w_head);
+            // a vocabulary of tokens: the product and its gradient stay
+            // `[b, t, vocab]` in memory, so the loss's passes over the
+            // vocabulary read each position's row in order (the layout
+            // pass would put the vocabulary first, for the weight
+            // gradient, which is an sgemm call in either layout).
+            // `LM_HEAD_BAR=0|1` overrides.
+            if crate::env_or("LM_HEAD_BAR", (vocab > 256) as usize) == 1 {
+                boundaries.push(logits);
+            }
             add_bias(&mut g, logits, b_head)
         }
         Some((kind, f)) => {
