@@ -1202,6 +1202,8 @@ fn train(cfg: &Cfg) {
     let fixed_batch = std::env::var("LM_FIXED_BATCH").is_ok();
     let t0 = Instant::now();
     let mut running = 0.0f64;
+    // steps in `running`: fewer than `log` in a resumed run's first line
+    let mut logged = start;
     let (mut x, mut y) = (vec![0.0f32; batch * ctx], vec![0.0f32; batch * ctx]);
     let mut stop = vec![0.0f32; batch];
     for s in start..steps {
@@ -1317,13 +1319,14 @@ fn train(cfg: &Cfg) {
                 p.write(&prog);
             }
         }
-        if let Some(c) = chat.as_ref().filter(|_| (s + 1) % log == 0) {
+        let log = if (s + 1) % log == 0 { s + 1 - std::mem::replace(&mut logged, s + 1) } else { 0 };
+        if let Some(c) = chat.as_ref().filter(|_| log > 0) {
             c.log(s + 1, running * (batch * ctx) as f64, log * batch, ctx, t0.elapsed().as_secs_f64());
             running = 0.0;
-        } else if let Some(t) = toks.as_ref().filter(|_| (s + 1) % log == 0) {
+        } else if let Some(t) = toks.as_ref().filter(|_| log > 0) {
             t.log(s + 1, running / log as f64, log * batch * ctx, t0.elapsed().as_secs_f64());
             running = 0.0;
-        } else if (s + 1) % log == 0 {
+        } else if log > 0 {
             println!(
                 "step {} train_bpc {:.3} elapsed {:.0}s",
                 s + 1,
