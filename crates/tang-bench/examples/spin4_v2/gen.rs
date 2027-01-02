@@ -681,6 +681,8 @@ struct Item {
     suite: String,
     prompt: Vec<usize>,
     options: Vec<Vec<usize>>,
+    /// Bytes of each option's text (for the normalized score).
+    bytes: Vec<usize>,
     answer: usize,
 }
 
@@ -697,7 +699,8 @@ fn eval_items(tok: Option<&Tok>) -> Vec<Item> {
             let options: Vec<Vec<usize>> = v["options"].as_array().expect("options").iter().map(ids).collect();
             let answer = v["answer"].as_u64().expect("answer") as usize;
             assert!(answer < options.len() && options.iter().all(|o| !o.is_empty()), "{path} line {}: options", n + 1);
-            Item { suite: v["suite"].as_str().unwrap_or("").to_string(), prompt: ids(&v["prompt"]), options, answer }
+            let bytes = options.iter().map(|o| o.iter().map(|&id| decode(tok, id).len()).sum()).collect();
+            Item { suite: v["suite"].as_str().unwrap_or("").to_string(), prompt: ids(&v["prompt"]), options, bytes, answer }
         })
         .collect();
     println!("eval: {} items from {path}", items.len());
@@ -734,7 +737,8 @@ fn log_probs(logits: &[f32], vocab: usize, wanted: &[(usize, usize)]) -> Vec<f64
 /// tokens after the prompt, and the item's pick the option with the
 /// largest (the first of a tie). Per suite: accuracy, its standard error
 /// `sqrt(p(1 − p) / n)` and the chance level (the mean of one over the
-/// number of options). An item whose prompt and longest option are more
+/// number of options); also the accuracy with each score divided by the
+/// option's length in bytes (`acc_norm` of lm-evaluation-harness). An item whose prompt and longest option are more
 /// than the checkpoint's window (`LM_CTX`) is not scored, and counted.
 ///
 /// A prompt runs once, in a lane of the `prompts` program; its last run
@@ -860,31 +864,40 @@ fn eval(rt: &Runtime, prompts: &mut Lanes, options: &mut Lanes, fresh: &Lanes, i
         }
     }
     let mut picks: Vec<i64> = Vec::new();
+    let mut picks_norm: Vec<i64> = Vec::new();
     let mut total = (0usize, 0usize);
     let mut rows = Vec::new();
     for suite in &suites {
-        let (mut n, mut right, mut over, mut chance) = (0usize, 0usize, 0usize, 0.0f64);
+        let (mut n, mut right, mut over, mut chance, mut right_norm) = (0usize, 0usize, 0usize, 0.0f64, 0usize);
         for (it, sc) in items.iter().zip(&scores).filter(|(it, _)| &it.suite == suite) {
             if !fits(it) {
                 over += 1;
                 picks.push(-1);
+                picks_norm.push(-1);
                 continue;
             }
             let pick = (0..sc.len()).rev().max_by(|&a, &b| sc[a].total_cmp(&sc[b])).unwrap();
             picks.push(pick as i64);
+            let per = |o: usize| sc[o] / it.bytes[o].max(1) as f64;
+            let pick_norm = (0..sc.len()).rev().max_by(|&a, &b| per(a).total_cmp(&per(b))).unwrap();
+            picks_norm.push(pick_norm as i64);
+            right_norm += (pick_norm == it.answer) as usize;
             n += 1;
             right += (pick == it.answer) as usize;
             chance += 1.0 / sc.len() as f64;
         }
         let acc = right as f64 / n.max(1) as f64;
         let se = (acc * (1.0 - acc) / n.max(1) as f64).sqrt();
+        let acc_norm = right_norm as f64 / n.max(1) as f64;
+        let se_norm = (acc_norm * (1.0 - acc_norm) / n.max(1) as f64).sqrt();
         println!(
-            "eval {suite}: {right} of {n} right, accuracy {acc:.4} (standard error {se:.4}, chance {:.4}), {over} over {ctx} tokens",
+            "eval {suite}: {right} of {n} right, accuracy {acc:.4} (standard error {se:.4}, chance {:.4}), per byte {acc_norm:.4} ({se_norm:.4}), {over} over {ctx} tokens",
             chance / n.max(1) as f64
         );
         total = (total.0 + n, total.1 + right);
         rows.push(serde_json::json!({
             "suite": suite, "items": n, "correct": right, "accuracy": acc, "stderr": se,
+            "correct_norm": right_norm, "accuracy_norm": acc_norm, "stderr_norm": se_norm,
             "chance": chance / n.max(1) as f64, "over_length": over,
         }));
     }
@@ -899,7 +912,7 @@ fn eval(rt: &Runtime, prompts: &mut Lanes, options: &mut Lanes, fresh: &Lanes, i
             "weights": std::env::var("LM_LOAD").unwrap_or_default(),
             "eval": std::env::var("GEN_EVAL").unwrap_or_default(),
             "window": ctx, "lanes": lanes, "seconds": seconds, "runs": runs, "tokens": stepped,
-            "items": total.0, "correct": total.1, "suites": rows, "picks": picks,
+            "items": total.0, "correct": total.1, "suites": rows, "picks": picks, "picks_norm": picks_norm,
         });
         std::fs::write(&path, serde_json::to_string_pretty(&out).unwrap() + "\n").unwrap();
         println!("wrote {path}");
