@@ -229,33 +229,9 @@ pub fn compile(g: &TensorGraph, outputs: &[TensorId]) -> (TensorGraph, Vec<Tenso
     compile_with_barriers(g, outputs, &[])
 }
 
-/// [`compile`] keeping `barriers` materialized: the passes never splice
-/// an output, so the barriers are passed as extra outputs and dropped
-/// from the returned list.
-///
-/// Why: across blocks the residual stream is a chain of maps
-/// (`h₁ = h₀ + attn₀ + ffn₀`, …) each read point-for-point, which
-/// `substitute_maps` happily splices, so every reader of `h_N` recomputes
-/// `x + Σ` over all earlier blocks: O(N) buffer reads per kernel, O(N²)
-/// overall, and more storage bindings than wgpu allows (16) from N = 2.
-/// Materializing each block's output bounds the chain to one block.
-pub fn compile_with_barriers(
-    g: &TensorGraph,
-    outputs: &[TensorId],
-    barriers: &[TensorId],
-) -> (TensorGraph, Vec<TensorId>) {
-    let all: Vec<TensorId> = outputs.iter().chain(barriers).copied().collect();
-    let (g, outs) = g.stabilize_softmax(&all);
-    let (g, outs) = g.substitute_maps(&outs);
-    let (g, outs) = g.eliminate_common(&outs);
-    let (g, outs) = g.merge_siblings(&outs);
-    let (g, outs) = g.relayout(&outs);
-    let (g, outs) = g.merge_reduce_dims(&outs);
-    let (mut g, mut outs) = g.split_reduce_dims(&outs);
-    g.schedule_auto(&outs);
-    outs.truncate(outputs.len());
-    (g, outs)
-}
+/// [`compile`] keeping `barriers` materialized (the pipeline lives in
+/// `tang-spin`, whose step programs are compiled with it).
+pub use tang_spin::graph::compile_with_barriers;
 
 /// The graph's node for input `k`.
 pub fn input_node(g: &TensorGraph, k: usize) -> TensorId {

@@ -54,12 +54,36 @@ impl<S: Scalar> Svd<S> {
         let n = a.ncols();
         assert!(m >= n);
 
-        // Start with A = U_0, V = I
-        let mut u = a.clone();
+        // Start with A = U_0, V = I. Scale A by its max absolute entry so
+        // Gram accumulations never overflow (e.g. 1e200) or underflow (1e-200).
+        let mut max_abs = S::ZERO;
+        for i in 0..m {
+            for j in 0..n {
+                let v = a.get(i, j).abs();
+                if v > max_abs {
+                    max_abs = v;
+                }
+            }
+        }
+        let scale = if max_abs > S::ZERO && (max_abs - max_abs) == S::ZERO {
+            max_abs
+        } else {
+            S::ONE
+        };
+        let mut u = if scale != S::ONE {
+            DMat::from_fn(m, n, |i, j| a.get(i, j) / scale)
+        } else {
+            a.clone()
+        };
         let mut v = DMat::<S>::identity(n);
 
-        let max_iter = 100 * n * n;
+        // One-sided Jacobi converges quadratically (~6-15 sweeps); cap to
+        // prevent O(n^2) sweep hangs on pathological inputs.
+        let max_iter = (30 * n).clamp(60, 200);
         let tol = S::EPSILON * S::from_i32(10);
+        // Above this |tau|, 1 + tau^2 == tau^2 to machine precision and
+        // tau * tau could overflow, so use the exact asymptotic t = 1/(2*tau).
+        let tau_big = S::ONE / S::EPSILON.sqrt();
 
         for _ in 0..max_iter {
             let mut converged = true;
@@ -79,21 +103,30 @@ impl<S: Scalar> Svd<S> {
                         apq += up * uq;
                     }
 
-                    // Skip if already orthogonal
-                    if apq.abs() < tol * (app * aqq).sqrt() {
+                    // Skip if already orthogonal (`<=` handles zero columns;
+                    // separate sqrts avoid app * aqq underflow/overflow).
+                    if apq.abs() <= tol * app.sqrt() * aqq.sqrt() {
                         continue;
                     }
-                    converged = false;
 
                     // Compute Jacobi rotation angle
                     let tau = (aqq - app) / (S::TWO * apq);
-                    let t = if tau >= S::ZERO {
+                    let t = if tau.abs() > tau_big {
+                        (S::TWO * tau).recip()
+                    } else if tau >= S::ZERO {
                         (tau + (S::ONE + tau * tau).sqrt()).recip()
                     } else {
                         -((-tau) + (S::ONE + tau * tau).sqrt()).recip()
                     };
+                    if t == S::ZERO || (t - t) != S::ZERO {
+                        continue;
+                    }
                     let c = (S::ONE + t * t).sqrt().recip();
                     let s = t * c;
+                    if s == S::ZERO {
+                        continue;
+                    }
+                    converged = false;
 
                     // Apply rotation to U columns p, q
                     for i in 0..m {
@@ -118,7 +151,8 @@ impl<S: Scalar> Svd<S> {
             }
         }
 
-        // Extract singular values = norms of U columns
+        // Extract singular values = norms of U columns (scaled back by `scale`)
+        let mut sigma_scaled = Vec::with_capacity(n);
         let mut sigma = Vec::with_capacity(n);
         for j in 0..n {
             let mut norm_sq = S::ZERO;
@@ -126,8 +160,9 @@ impl<S: Scalar> Svd<S> {
                 norm_sq += u.get(i, j) * u.get(i, j);
             }
             let norm = norm_sq.sqrt();
-            sigma.push(norm);
-            if norm > S::EPSILON {
+            sigma_scaled.push(norm);
+            sigma.push(norm * scale);
+            if norm > tol {
                 let inv = norm.recip();
                 for i in 0..m {
                     let v = u.get(i, j) * inv;
@@ -145,8 +180,49 @@ impl<S: Scalar> Svd<S> {
         });
 
         let s = DVec::from_fn(n, |i| sigma[order[i]]);
-        let u_sorted = DMat::from_fn(m, n, |i, j| u.get(i, order[j]));
+        let mut u_sorted = DMat::from_fn(m, n, |i, j| u.get(i, order[j]));
         let vt_sorted = DMat::from_fn(n, n, |i, j| v.get(j, order[i]));
+
+        // Complete any zero / numerically-null columns of U so U^T U = I
+        // using 2-pass Modified Gram-Schmidt against the preceding columns.
+        for col in 0..n {
+            if sigma_scaled[order[col]] > tol {
+                continue;
+            }
+            let mut best_vec = alloc::vec![S::ZERO; m];
+            let mut best_norm = S::ZERO;
+            for k in 0..m {
+                let mut cand = alloc::vec![S::ZERO; m];
+                cand[k] = S::ONE;
+                // Two passes of MGS for full machine-precision orthogonality
+                for _ in 0..2 {
+                    for prev in 0..col {
+                        let mut dot = S::ZERO;
+                        for i in 0..m {
+                            dot += u_sorted.get(i, prev) * cand[i];
+                        }
+                        for i in 0..m {
+                            cand[i] -= dot * u_sorted.get(i, prev);
+                        }
+                    }
+                }
+                let mut norm_sq = S::ZERO;
+                for i in 0..m {
+                    norm_sq += cand[i] * cand[i];
+                }
+                let norm = norm_sq.sqrt();
+                if norm > best_norm {
+                    best_norm = norm;
+                    best_vec = cand;
+                }
+            }
+            if best_norm > S::ZERO {
+                let inv = best_norm.recip();
+                for i in 0..m {
+                    u_sorted.set(i, col, best_vec[i] * inv);
+                }
+            }
+        }
 
         Svd {
             u: u_sorted,
@@ -289,6 +365,107 @@ mod tests {
             "rank should be 1, got {}",
             svd.rank(1e-10)
         );
+    }
+
+    #[test]
+    fn svd_zero_columns() {
+        // Two columns exactly zero (as in sparse count tables): no NaN, rank 2,
+        // and U^T U = I, V^T V = I even on rank-deficient and all-zero inputs.
+        let rows = [
+            [1.0, 0.0, 2.0, 0.0],
+            [0.0, 0.0, 3.0, 0.0],
+            [4.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+        ];
+        let a = DMat::from_fn(4, 4, |i, j| rows[i][j]);
+        let r1 = DMat::from_fn(4, 3, |i, j| ((i + 1) * (j + 2)) as f64);
+        let wide = DMat::from_fn(3, 5, |i, j| if j < 2 { ((i + 1) * (j + 1)) as f64 } else { 0.0 });
+        for m in [
+            a.clone(),
+            a.transpose(),
+            r1,
+            wide,
+            DMat::<f64>::zeros(4, 3),
+            DMat::<f64>::zeros(3, 3),
+            DMat::<f64>::zeros(2, 4),
+        ] {
+            let svd = Svd::new(&m);
+            let recon = svd.reconstruct();
+            for i in 0..m.nrows() {
+                for j in 0..m.ncols() {
+                    assert!(
+                        (recon.get(i, j) - m.get(i, j)).abs() < 1e-10,
+                        "mismatch at ({i}, {j}): {} vs {}",
+                        recon.get(i, j),
+                        m.get(i, j)
+                    );
+                }
+            }
+            // Check U^T U == I_k and V^T V == I_k (where vt is k x n, so vt * vt^T == I_k)
+            let k = svd.s.len();
+            let utu = svd.u.transpose().mul_mat(&svd.u);
+            let vvt = svd.vt.mul_mat(&svd.vt.transpose());
+            for i in 0..k {
+                for j in 0..k {
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (utu.get(i, j) - want).abs() < 1e-10,
+                        "U^T U ({i},{j}) = {}, expected {want}",
+                        utu.get(i, j)
+                    );
+                    assert!(
+                        (vvt.get(i, j) - want).abs() < 1e-10,
+                        "V^T V ({i},{j}) = {}, expected {want}",
+                        vvt.get(i, j)
+                    );
+                }
+            }
+        }
+        assert_eq!(Svd::new(&a).rank(1e-10), 2);
+    }
+
+    #[test]
+    fn svd_extreme_scales_no_hang() {
+        // Tiny, huge, and wildly mixed scales must not underflow/overflow or hang.
+        for scale in [1e-180_f64, 1e180_f64] {
+            let a = DMat::from_fn(4, 4, |i, j| ((i * 3 + j + 1) as f64) * scale);
+            let svd = Svd::new(&a);
+            for &s in svd.s.iter() {
+                assert!(s.is_finite() && s >= 0.0, "non-finite singular value {s}");
+            }
+            let recon = svd.reconstruct();
+            for i in 0..4 {
+                for j in 0..4 {
+                    let err = (recon.get(i, j) - a.get(i, j)).abs();
+                    assert!(err <= 1e-10 * scale, "scale {scale}: err {err}");
+                }
+            }
+            let utu = svd.u.transpose().mul_mat(&svd.u);
+            for i in 0..4 {
+                for j in 0..4 {
+                    let want = if i == j { 1.0 } else { 0.0 };
+                    assert!((utu.get(i, j) - want).abs() < 1e-10);
+                }
+            }
+        }
+        // Extreme condition number / tau overflow regime
+        let mixed = DMat::from_fn(3, 3, |i, j| match (i, j) {
+            (0, 0) => 1e150_f64,
+            (0, 1) => 1e-150_f64,
+            (1, 1) => 1e-150_f64,
+            (2, 2) => 1.0_f64,
+            _ => 0.0_f64,
+        });
+        let svd = Svd::new(&mixed);
+        assert!(svd.s.iter().all(|s| s.is_finite()));
+        assert!((svd.s[0] - 1e150).abs() <= 1e136);
+        assert!((svd.s[1] - 1.0).abs() <= 1e-12);
+        // f32 extreme scales too
+        for scale in [1e-25_f32, 1e25_f32] {
+            let a = DMat::from_fn(3, 3, |i, j| ((i + 2 * j + 1) as f32) * scale);
+            let svd = Svd::new(&a);
+            assert!(svd.s.iter().all(|s| s.is_finite()));
+        }
     }
 
     #[test]

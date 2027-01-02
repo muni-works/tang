@@ -263,3 +263,220 @@ impl CudaDevice {
         self.stream.synchronize().expect("cuda sync");
     }
 }
+
+thread_local! {
+    /// One cuBLAS handle per context and the workspace it computes in,
+    /// made at the first `sgemm`.
+    static BLAS: RefCell<HashMap<usize, (cudarc::cublas::sys::cublasHandle_t, cudarc::driver::CudaSlice<u8>)>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Bytes of the workspace every cuBLAS call of a context computes in (the
+/// size cuBLAS documents for its own pool on its largest architectures).
+const BLAS_WORKSPACE: usize = 32 << 20;
+
+/// A kernel whose source is a `// cublas-gemm:` call
+/// (`tang_compile`'s `gemm_patch`): `[n, m, k, opY, opX, readY, readX,
+/// ldY, ldX]`, or `None` for an ordinary kernel.
+pub(crate) fn gemm_call(source: &str) -> Option<[usize; 9]> {
+    let line = source.strip_prefix("// cublas-gemm: ")?.lines().next()?;
+    let v: Vec<usize> = line.split(' ').map(|x| x.parse().expect("cublas-gemm header")).collect();
+    Some(v.try_into().expect("cublas-gemm header: nine numbers"))
+}
+
+/// A kernel whose source is a `// cublas-gemm-batched:` call
+/// (`tang_compile`'s `gemm_batched_call`): `[rows, cols, k, opA, opB,
+/// readA, readB, ldA, ldB, ldO, nb]` and the element offsets `a b o` of
+/// every batch entry.
+pub(crate) fn gemm_batched_call(source: &str) -> Option<([usize; 11], Vec<usize>)> {
+    let mut lines = source.strip_prefix("// cublas-gemm-batched: ")?.lines();
+    let nums = |l: &str| -> Vec<usize> {
+        l.split(' ').filter(|x| !x.is_empty()).map(|x| x.parse().expect("cublas-gemm-batched header")).collect()
+    };
+    let call: [usize; 11] = nums(lines.next()?).try_into().expect("cublas-gemm-batched header: eleven numbers");
+    let offs = nums(lines.next()?.strip_prefix("// offs:").expect("cublas-gemm-batched offsets"));
+    assert_eq!(offs.len(), 3 * call[10], "cublas-gemm-batched offsets");
+    Some((call, offs))
+}
+
+thread_local! {
+    /// Device pointer tables of the batched products, per (call, buffers).
+    #[allow(clippy::type_complexity)]
+    static TABLES: RefCell<HashMap<(usize, usize, u64, u64, u64), [cudarc::driver::CudaSlice<u64>; 3]>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Column-major `O_e(rows×cols) = op(A_e)·op(B_e)` for every batch entry
+/// `e` on `stream`, one `sgemmBatched` call.
+///
+/// # Safety
+/// The pointers are live device buffers of at least the sizes the call implies.
+pub(crate) unsafe fn sgemm_batched(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    call: [usize; 11],
+    offs: &[usize],
+    a: cudarc::driver::sys::CUdeviceptr,
+    b: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    use cudarc::cublas::sys;
+    use cudarc::driver::DevicePtr;
+    let [rows, cols, k, op_a, op_b, _, _, ld_a, ld_b, ld_o, nb] = call;
+    let handle = blas_on(stream);
+    let op = |t: usize| match t {
+        0 => sys::cublasOperation_t::CUBLAS_OP_N,
+        _ => sys::cublasOperation_t::CUBLAS_OP_T,
+    };
+    let (one, zero) = (1.0f32, 0.0f32);
+    let key = (source.as_ptr() as usize, source.len(), a, b, out);
+    batched_tables(stream, source, nb, offs, a, b, out);
+    TABLES.with(|t| {
+        let t = t.borrow();
+        let tables = &t[&key];
+        let (pa, _ga) = tables[0].device_ptr(stream);
+        let (pb, _gb) = tables[1].device_ptr(stream);
+        let (po, _go) = tables[2].device_ptr(stream);
+        let status = sys::cublasSgemmBatched(
+            handle,
+            op(op_a),
+            op(op_b),
+            rows as i32,
+            cols as i32,
+            k as i32,
+            &one,
+            pa as *const *const f32,
+            ld_a as i32,
+            pb as *const *const f32,
+            ld_b as i32,
+            &zero,
+            po as *const *mut f32,
+            ld_o as i32,
+            nb as i32,
+        );
+        assert_eq!(status, sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublas sgemmBatched");
+    });
+}
+
+/// The pointer tables of a batched product over these buffers, made once.
+fn batched_tables(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    nb: usize,
+    offs: &[usize],
+    a: cudarc::driver::sys::CUdeviceptr,
+    b: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    let key = (source.as_ptr() as usize, source.len(), a, b, out);
+    TABLES.with(|t| {
+        t.borrow_mut().entry(key).or_insert_with(|| {
+            let table = |base: u64, which: usize| {
+                let ptrs: Vec<u64> = (0..nb).map(|e| base + 4 * offs[3 * e + which] as u64).collect();
+                stream.clone_htod(&ptrs).expect("pointer table")
+            };
+            [table(a, 0), table(b, 1), table(out, 2)]
+        });
+    });
+}
+
+/// What a cuBLAS kernel needs before it can run inside a stream capture:
+/// the handle, and for a batched product its pointer tables (an upload
+/// recorded in a graph would replay from freed host memory).
+pub(crate) fn blas_prepare(
+    stream: &std::sync::Arc<CudaStream>,
+    source: &str,
+    ptrs: &dyn Fn(usize) -> cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    if gemm_call(source).is_some() {
+        blas_handle(stream);
+    }
+    if let Some((call, offs)) = gemm_batched_call(source) {
+        blas_handle(stream);
+        batched_tables(stream, source, call[10], &offs, ptrs(call[5]), ptrs(call[6]), out);
+    }
+}
+
+/// The context's cuBLAS handle and its workspace, made at the first product.
+fn blas_handle(stream: &std::sync::Arc<CudaStream>) -> (cudarc::cublas::sys::cublasHandle_t, u64) {
+    use cudarc::cublas::{result, sys};
+    use cudarc::driver::DevicePtr;
+    let key = std::sync::Arc::as_ptr(stream.context()) as usize;
+    BLAS.with(|b| {
+        let mut b = b.borrow_mut();
+        let (h, ws) = b.entry(key).or_insert_with(|| {
+            let h = result::create_handle().expect("TANG_CUBLAS=1 needs libcublas");
+            if std::env::var("TANG_CUBLAS_TF32").ok().as_deref() == Some("1") {
+                // SAFETY: a live handle
+                unsafe { sys::cublasSetMathMode(h, sys::cublasMath_t::CUBLAS_TF32_TENSOR_OP_MATH) };
+            }
+            (h, stream.alloc_zeros::<u8>(BLAS_WORKSPACE).expect("cublas workspace"))
+        });
+        let (p, _guard) = ws.device_ptr(stream);
+        assert_eq!(p % 256, 0, "cublas workspace alignment");
+        (*h, p)
+    })
+}
+
+/// The context's handle set to run on `stream` in the context's own
+/// workspace. `cublasSetStream` puts a handle back on cuBLAS's default
+/// workspace pool, so the workspace is set again after it, every call.
+/// Without one, a call recorded in a stream capture takes its scratch
+/// memory from that pool at record time; replays of calls recorded on
+/// different streams then run at once in the same memory (seen as
+/// CUDA_ERROR_ILLEGAL_ADDRESS, Xid 31, some hundreds of steps in). A
+/// workspace of the caller's is what cuBLAS documents for captures; it is
+/// one buffer, so calls that may run at once must not share it: a capture
+/// records every cuBLAS kernel on one stream (`Program::launch_dag`).
+fn blas_on(stream: &std::sync::Arc<CudaStream>) -> cudarc::cublas::sys::cublasHandle_t {
+    use cudarc::cublas::{result, sys};
+    let (handle, workspace) = blas_handle(stream);
+    // SAFETY: a live handle, a live stream and a live device buffer of that size
+    let status = unsafe {
+        result::set_stream(handle, stream.cu_stream() as _).expect("cublas stream");
+        sys::cublasSetWorkspace_v2(handle, workspace as *mut core::ffi::c_void, BLAS_WORKSPACE)
+    };
+    assert_eq!(status, sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS, "cublas workspace");
+    handle
+}
+
+/// Column-major `O(n×m) = op(Y)·op(X)` on `stream` (f32; with
+/// `TANG_CUBLAS_TF32=1` the products run on tensor cores with 10-bit
+/// mantissas).
+///
+/// # Safety
+/// The pointers are live device buffers of at least the sizes the call implies.
+pub(crate) unsafe fn sgemm(
+    stream: &std::sync::Arc<CudaStream>,
+    call: [usize; 9],
+    y: cudarc::driver::sys::CUdeviceptr,
+    x: cudarc::driver::sys::CUdeviceptr,
+    out: cudarc::driver::sys::CUdeviceptr,
+) {
+    use cudarc::cublas::{result, sys};
+    let [n, m, k, op_y, op_x, _, _, ld_y, ld_x] = call;
+    let handle = blas_on(stream);
+    let op = |t: usize| match t {
+        0 => sys::cublasOperation_t::CUBLAS_OP_N,
+        _ => sys::cublasOperation_t::CUBLAS_OP_T,
+    };
+    let (one, zero) = (1.0f32, 0.0f32);
+    result::sgemm(
+        handle,
+        op(op_y),
+        op(op_x),
+        n as i32,
+        m as i32,
+        k as i32,
+        &one,
+        y as *const f32,
+        ld_y as i32,
+        x as *const f32,
+        ld_x as i32,
+        &zero,
+        out as *mut f32,
+        n as i32,
+    )
+    .expect("cublas sgemm");
+}

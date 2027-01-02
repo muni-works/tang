@@ -50,7 +50,7 @@ default = []
 metal = ["dep:metal"]
 # CUDA backend of tang-gpu's program runner for `TensorGraph::to_cuda`
 # programs (cudarc, dynamic loading of libcuda/libnvrtc at run time).
-cuda = ["tang-gpu/cuda"]
+cuda = ["tang-gpu/cuda", "tang-spin/cuda"]
 # ds_multi_gpu collectives on device buffers (tang-moe NCCL; libnccl loaded at run time)
 nccl = ["cuda", "dep:tang-moe", "tang-moe/nccl"]
 # Vulkan decode kernels as GLSL -> SPIR-V (shaderc, built from source).
@@ -123,6 +123,8 @@ tang-expr   = { workspace = true }
 tang-compile = { workspace = true }
 tang-gpu    = { workspace = true }
 tang-train  = { workspace = true }
+# the spin model's graph pieces and step programs (`spin4_v2`)
+tang-spin   = { workspace = true }
 tang-tensor = { workspace = true }
 tang-infer  = { workspace = true }
 metal       = { version = "0.33", optional = true }
@@ -183,3 +185,160 @@ required-features = ["cuda"]
 [[example]]
 name = "attention_fragments"
 required-features = ["metal"]
+
+[[example]]
+name = "spin_lm_gpu"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_longctx"
+path = "examples/spin_longctx/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_inlen"
+path = "examples/spin_inlen/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_energy"
+path = "examples/spin_energy/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_s5spin"
+path = "examples/spin_s5spin/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_sig"
+path = "examples/spin_sig/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_hyper"
+path = "examples/spin_hyper/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_se3"
+path = "examples/spin_se3/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_hybrid"
+path = "examples/spin_hybrid/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin_loops"
+path = "examples/spin_loops/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_scale"
+path = "examples/spin2_scale/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_reset"
+path = "examples/spin2_reset/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_states"
+path = "examples/spin2_states/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_rates"
+path = "examples/spin2_rates/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_prefix"
+path = "examples/spin2_prefix/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_conf"
+path = "examples/spin2_conf/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_code"
+path = "examples/spin2_code/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin2_lattice"
+path = "examples/spin2_lattice/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin3_settle"
+path = "examples/spin3_settle/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin3_puzzle"
+path = "examples/spin3_puzzle/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin3_ring"
+path = "examples/spin3_ring/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spectral_wfa"
+path = "examples/spectral_wfa/main.rs"
+
+[[example]]
+name = "spin3_sweep"
+path = "examples/spin3_sweep/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "text_lm"
+path = "examples/text_lm/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spin4_v2"
+path = "examples/spin4_v2/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "lm_tput"
+path = "examples/lm/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "lm_train"
+path = "examples/lm/train.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "lm_serve"
+path = "examples/lm/serve.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "spectral2"
+path = "examples/spectral2/main.rs"
+
+[[example]]
+name = "cascade_ptr"
+path = "examples/cascade_ptr/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "backbone_bench"
+path = "examples/backbone_bench/main.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "mu_evolve"
+path = "examples/mu_evolve/main.rs"
+required-features = ["cuda"]

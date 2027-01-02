@@ -1,0 +1,25 @@
+[package]
+name = "tang-spin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The spin language model as tensor IR: its graph pieces, a checkpoint's settings and weights, and the step programs that serve it"
+repository.workspace = true
+publish = false
+
+[dependencies]
+tang = { workspace = true, features = ["std"] }
+tang-expr = { workspace = true }
+tang-compile = { workspace = true }
+tang-gpu = { workspace = true }
+serde_json = "1"
+
+[features]
+default = []
+# The step programs and the server (`step`, `server`): they run on tang-gpu's CUDA backend.
+cuda = ["tang-gpu/cuda"]
+
+[[example]]
+name = "serve_bench"
+required-features = ["cuda"]

@@ -39,6 +39,36 @@ pub(super) struct Addr {
     pub coefs: Vec<i64>,
 }
 
+/// A reduction over several fixed reduce dims, flattened to one array
+/// coordinate `k` (row-major over `reds`): the address of an arg with
+/// coefficients `coefs` over the original space is affine in `k` exactly
+/// when every non-last reduce dim's coefficient is the coefficient of the
+/// last times the product of the sizes after it. Then `addr(coords, reds)
+/// == addr(coords, [k])`; returns the flattened address (point coefs, then
+/// the last reduce coef), or `None` when flattening would change an address.
+pub(super) fn flatten_red(addr: &Addr, pts: usize, reds: &[usize]) -> Option<Addr> {
+    if reds.len() <= 1 {
+        return Some(addr.clone());
+    }
+    if addr.coefs.len() != pts + reds.len() {
+        return None;
+    }
+    let last = addr.coefs[pts + reds.len() - 1];
+    let mut after = 1i64;
+    for j in (0..reds.len()).rev() {
+        if addr.coefs[pts + j] != last * after {
+            return None;
+        }
+        after = after.checked_mul(reds[j] as i64)?;
+    }
+    let mut coefs = addr.coefs[..pts].to_vec();
+    coefs.push(last);
+    Some(Addr {
+        offset: addr.offset,
+        coefs,
+    })
+}
+
 /// One product of the bilinear body: buffers (storage nodes) of the two
 /// operands and their addresses over the reduction's space; A has no
 /// coefficient on `dx`, B none on `dy`.
@@ -118,7 +148,33 @@ impl TensorGraph {
         let red_node = self.tiled_reduction(root)?;
         let rc = self.comp_at(red_node)?;
         let epilogue = red_node != root;
-        if rc.red.len() != 1 || rc.tuple > 1 {
+        let reds: Vec<usize> = rc.red.iter().map(|d| d.fixed()).collect::<Option<Vec<_>>>()?;
+        if reds.is_empty() || rc.tuple > 1 {
+            return None;
+        }
+        // several reduce dims flatten into one k axis when every operand's
+        // address is affine in the row-major flattening (the cliff: a
+        // weight gradient summed over batch and sequence). Only pure sums
+        // (an epilogue map would need its own flattened addresses).
+        let multi_red = reds.len() > 1;
+        // a pure sum per output slot (a merged sibling reduction is a
+        // tuple of sums: width > 1, combine = elementwise a + e)
+        let additive = |m: &super::Monoid| -> bool {
+            let n = m.combine.nodes_slice();
+            m.width > 0
+                && (0..m.width).all(|i| match n[m.outs[i].index() as usize] {
+                    Node::Add(a, b) => {
+                        let v = |e: tang_expr::ExprId| match n[e.index() as usize] {
+                            Node::Var(v) => v as usize,
+                            _ => usize::MAX,
+                        };
+                        (v(a) == i && v(b) == m.width + i)
+                            || (v(a) == m.width + i && v(b) == i)
+                    }
+                    _ => false,
+                })
+        };
+        if multi_red && !rc.monoid.as_ref().is_some_and(additive) {
             return None;
         }
         // the epilogue must read the reduction at its own coordinates
@@ -188,9 +244,10 @@ impl TensorGraph {
             out_pairs.push(pairs.into_iter().map(|(a, b, _)| (a, b)).collect());
         }
         let pts = fixed(rc.points());
-        let k_total = rc.red[0].n();
+        let k_total = reds.iter().product::<usize>();
         let rank = rc.rank();
-        let kdim = rank - 1;
+        let kdim = pts.len();
+        let flat = |a: Addr| -> Option<Addr> { flatten_red(&a, pts.len(), &reds) };
         let mut non_unit = (0..pts.len()).rev().filter(|&d| pts[d] > 1);
         let dx = non_unit.next()?;
         let dy = super::tile::largest_other(&pts, dx)?;
@@ -220,14 +277,35 @@ impl TensorGraph {
                             && r.args.iter().all(|x| !x.view.guard && is_buffer(x.src.n()))
                     })
             };
+            let flat_ok = !multi_red
+                || mc.args.iter().all(|s| {
+                    let view = s.view.compose(&a.view, rank);
+                    if let super::Op::Iota(d) = &self.nodes[s.src.n()].op {
+                        let f = match view.forms.get(*d) {
+                            Some(f) => f,
+                            None => return false,
+                        };
+                        let ad = Addr {
+                            offset: f.offset,
+                            coefs: f.coefs.clone(),
+                        };
+                        flatten_red(&ad, pts.len(), &reds).is_some()
+                    } else if is_buffer(s.src.n()) {
+                        let comp = Arg { src: s.src, view };
+                        flatten_red(&self.flat_addr(&comp, rank), pts.len(), &reds).is_some()
+                    } else {
+                        false
+                    }
+                });
             mc.monoid.is_none()
                 && mc.red.is_empty()
                 && mc.width() == 1
+                && flat_ok
                 && mc.args.iter().all(|s| {
                     !s.view.guard
                         && (matches!(self.nodes[s.src.n()].op, super::Op::Iota(_))
                             || is_buffer(s.src.n())
-                            || nested(s.src.n()))
+                            || (!multi_red && nested(s.src.n())))
                 })
         };
         let mut outs: Vec<Vec<Term>> = Vec::with_capacity(out_pairs.len());
@@ -243,8 +321,8 @@ impl TensorGraph {
                 {
                     return None;
                 }
-                let addr_a = self.flat_addr(&rc.args[va], rank);
-                let addr_b = self.flat_addr(&rc.args[vb], rank);
+                let addr_a = flat(self.flat_addr(&rc.args[va], rank))?;
+                let addr_b = flat(self.flat_addr(&rc.args[vb], rank))?;
                 // A varies along rows (dy) and k, B along cols (dx) and k
                 let (a_arg, b_arg, addr_a, addr_b) =
                     if addr_a.coefs[dx] == 0 && addr_b.coefs[dy] == 0 {
@@ -268,10 +346,11 @@ impl TensorGraph {
                 let (buf_b, map_b) = operand(b_arg)?;
                 // a map is staged in the order of the buffer it reads
                 // along the most dims (its own layout may be transposed)
-                let layout = |v: usize, addr: Addr| -> Addr {
+                let layout = |v: usize, addr: Addr| -> Option<Addr> {
                     let outer = &rc.args[v];
                     let mc = self.comp_at(outer.src.n()).unwrap();
-                    mc.args
+                    let a = mc
+                        .args
                         .iter()
                         .filter(|s| is_buffer(s.src.n()))
                         .map(|s| {
@@ -279,14 +358,15 @@ impl TensorGraph {
                             self.flat_addr(&Arg { src: s.src, view }, rank)
                         })
                         .max_by_key(|a| a.coefs.iter().filter(|&&c| c != 0).count())
-                        .unwrap_or(addr)
+                        .unwrap_or(addr);
+                    flat(a)
                 };
                 let addr_a = match map_a {
-                    Some(v) => layout(v, addr_a),
+                    Some(v) => layout(v, addr_a)?,
                     None => addr_a,
                 };
                 let addr_b = match map_b {
-                    Some(v) => layout(v, addr_b),
+                    Some(v) => layout(v, addr_b)?,
                     None => addr_b,
                 };
                 terms.push(Term {

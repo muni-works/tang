@@ -140,6 +140,15 @@ pub fn batch_graph(
                         bands: Some(bands),
                         ..
                     } => ng.semiring_scan_banded(ins[0], ins[1], bands, dim, reverse, *ring)?,
+                    ScanKind::LowRank => {
+                        ng.low_rank_scan(ins[0], ins[1], ins.get(2).copied(), dim, reverse)?
+                    }
+                    ScanKind::LowRankGrad => {
+                        match ins.get(4) {
+                            Some(&b) => ng.low_rank_grad_outer(ins[0], ins[1], ins[2], ins[3], b, dim, reverse)?,
+                            None => ng.low_rank_grad(ins[0], ins[1], ins[2], ins[3], dim, reverse)?,
+                        }
+                    }
                     ScanKind::Delta(_) => {
                         return err(format!("batch_graph: scan {i} is a fused delta step"))
                     }

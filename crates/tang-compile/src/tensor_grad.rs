@@ -623,9 +623,13 @@ impl TensorGraph {
         // then leave its range, so every view that reads it is guarded —
         // dy among them, which zeroes the out-of-range terms. Contributions
         // the forward dropped as padding never reach `a`.
+        //
+        // An unguarded read (`i − k + pad` into a padded source) is
+        // inverted the same way: its gated sum over the whole range of
+        // the coord has one live term, the eliminated one.
         let n_points = c.points().len();
         let mut elim: Vec<Option<usize>> = vec![None; old_rank];
-        if arg.view.guard {
+        {
             scatter.retain(|&d| {
                 if gathered(d) {
                     return true;
@@ -690,7 +694,7 @@ impl TensorGraph {
         }
         // A guarded arg's coords may also be renamed onto a wider range
         // (a source longer than the space reads), so guard every read.
-        let guard_all = arg.view.guard;
+        let guard_all = arg.view.guard || elim.iter().any(Option::is_some);
         let subst_view = View {
             guard: false,
             forms: subst.clone(),
@@ -1365,6 +1369,43 @@ mod tests {
         assert!(g.nodes()[grads[0].index()..]
             .iter()
             .all(|n| !matches!(n.op, Op::Iota(_))));
+    }
+
+    /// An unguarded band read `y[i, k] = q[i]·x[i − k + pad]` into a padded
+    /// source: dx solves `i = τ + k − pad` instead of a gated sum over all
+    /// `i`, so its reduction is over the band alone.
+    #[test]
+    fn grads_through_an_unguarded_band_read() {
+        let (t, w) = (6usize, 3usize);
+        let pad = w as i64 - 1;
+        let mut g = TensorGraph::new();
+        let q = g.input(&[t]);
+        let x = g.input(&[t + w - 1]);
+        let xv = View {
+            gather: None,
+            forms: vec![Form { coefs: vec![1, -1], offset: pad }],
+            guard: false,
+        };
+        let y = g
+            .comp(
+                &[t, w],
+                &[],
+                vec![Arg { src: q, view: View::pick(2, &[Some(0)]) }, Arg { src: x, view: xv }],
+                None,
+                |v| vec![v[0] * v[1]],
+            )
+            .unwrap();
+        let act = g.map(&[y], |v| v[0] * v[0]).unwrap();
+        let grads = g.backward(act, &[q, x]).unwrap();
+        let inputs = [ramp(t, 0.3, -1.0), ramp(t + w - 1, 0.2, -0.4)];
+        check_grad(&g, act, &inputs, 0, grads[0]);
+        check_grad(&g, act, &inputs, 1, grads[1]);
+        // no index tensors, and no sum over t in dx
+        assert!(g.nodes()[grads[1].index()..]
+            .iter()
+            .all(|n| !matches!(n.op, Op::Iota(_))));
+        let Op::Comp(c) = &g.nodes()[grads[1].index()].op else { panic!("dx is a comp") };
+        assert_eq!(crate::tensor::fixed(&c.red), vec![w]);
     }
 
     #[test]

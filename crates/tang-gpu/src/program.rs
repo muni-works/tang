@@ -464,6 +464,48 @@ pub struct Program {
     order: Vec<usize>,
     /// wgpu: the run recorded by [`capture`](Self::capture).
     recording: Option<WgpuRecording>,
+    /// CUDA: graphs captured earlier, keyed by the slot layout they were
+    /// recorded over ([`swap`](Self::swap) parks the current one here and
+    /// takes back the one recorded for the new layout).
+    #[cfg(feature = "cuda")]
+    graph_cache: Vec<(Vec<usize>, cudarc::driver::CudaGraph)>,
+    /// CUDA: page-locked staging of [`write_queued`](Self::write_queued), per slot.
+    #[cfg(feature = "cuda")]
+    staged: std::cell::RefCell<std::collections::HashMap<usize, Staged>>,
+    /// CUDA: page-locked scratch of [`read_words_all`](Self::read_words_all).
+    #[cfg(feature = "cuda")]
+    scratch: std::cell::RefCell<Option<Staged>>,
+}
+
+/// Page-locked host memory an upload is queued from
+/// ([`Program::write_queued`]): the copy reads it after the call returns.
+#[cfg(feature = "cuda")]
+struct Staged {
+    host: *mut f32,
+    len: usize,
+    /// A copy out of it may still be queued.
+    pending: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl Staged {
+    fn new(d: &CudaDevice, len: usize) -> Self {
+        use cudarc::driver::sys;
+        d.stream.context().bind_to_thread().expect("bind context");
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        let r = unsafe { sys::cuMemHostAlloc(&mut p, len.max(1) * 4, 0) };
+        assert_eq!(r, sys::CUresult::CUDA_SUCCESS, "cuMemHostAlloc");
+        Staged { host: p as *mut f32, len, pending: false }
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl Drop for Staged {
+    fn drop(&mut self) {
+        unsafe {
+            cudarc::driver::sys::cuMemFreeHost(self.host as *mut std::ffi::c_void);
+        }
+    }
 }
 
 /// What [`Program::tuned`] did.
@@ -761,6 +803,12 @@ impl Program {
             args: Vec::new(),
             order: plan.order.clone(),
             recording: None,
+            #[cfg(feature = "cuda")]
+            graph_cache: Vec::new(),
+            #[cfg(feature = "cuda")]
+            staged: Default::default(),
+            #[cfg(feature = "cuda")]
+            scratch: Default::default(),
         };
         p.args = p
             .program
@@ -1121,6 +1169,7 @@ impl Program {
         let launches = items.len();
         *graph = None;
         *fused = Some(items);
+        self.graph_cache.clear();
         (launches, phases, grid)
     }
 
@@ -1171,8 +1220,24 @@ impl Program {
                 d.capturable(),
                 "capture needs Runtime::cuda_capturable (own stream, no event tracking)"
             );
-            if let Storage::Cuda { graph, .. } = &mut self.storage {
+            if let Storage::Cuda { slots, host, graph, .. } = &mut self.storage {
                 *graph = None;
+                let now = Self::cuda_layout_key(slots, host);
+                self.graph_cache.retain(|(l, _)| *l != now);
+            }
+            // cuBLAS kernels: handle and pointer tables exist before the capture
+            if let Storage::Cuda { slots, host, .. } = &self.storage {
+                use cudarc::driver::DevicePtr;
+                let at = |s: usize| match &host[s] {
+                    Some(h) => h.dev,
+                    None => slots[s].device_ptr(&d.stream).0,
+                };
+                for &i in &self.order {
+                    let (k, args) = (&self.program.kernels[i], &self.args[i]);
+                    if k.source.starts_with("// cublas-gemm") {
+                        crate::cuda::blas_prepare(&d.stream, &k.source, &|r| at(args[r]), at(args[args.len() - 1]));
+                    }
+                }
             }
             d.sync();
             d.stream
@@ -1232,6 +1297,15 @@ impl Program {
         }
     }
 
+    /// A captured graph is current (CUDA): [`run`](Self::run) replays it.
+    pub fn has_graph(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Storage::Cuda { graph, .. } = &self.storage {
+            return graph.is_some();
+        }
+        false
+    }
+
     /// Run kernel `i` only (its inputs must already be computed).
     pub fn run_kernel(&self, rt: &Runtime, i: usize) {
         match rt {
@@ -1271,15 +1345,21 @@ impl Program {
 
     /// Kernel dependencies in launch order, from slot hazards: the last
     /// writer of every slot it reads (RAW), and of every slot it writes
-    /// (WAW), and every reader of those since (WAR). Indices into `order`.
+    /// (WAW), and every reader of those since (WAR). Also serializes
+    /// launches of the same compiled module when that module carries
+    /// `__device__` split-K scratchpad globals (`tang_partial`/`tang_part`),
+    /// which would otherwise race across streams. Indices into `order`.
     #[cfg(feature = "cuda")]
     fn hazard_deps(&self) -> Vec<Vec<usize>> {
         let mut last_w: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut readers: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
+        let mut last_scratch: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         let mut deps = Vec::with_capacity(self.order.len());
         for (n, &i) in self.order.iter().enumerate() {
-            let outs = 1 + self.program.kernels[i].writes.len();
+            let k = &self.program.kernels[i];
+            let outs = 1 + k.writes.len();
             let a = &self.args[i];
             let (rd, wr) = a.split_at(a.len() - outs.min(a.len()));
             let mut dv: Vec<usize> = Vec::new();
@@ -1289,6 +1369,15 @@ impl Program {
             for s in wr {
                 dv.extend(last_w.get(s));
                 dv.extend(readers.get(s).into_iter().flatten());
+            }
+            let src = k.source.as_str();
+            if src.contains("tang_partial")
+                || src.contains("tang_arrived")
+                || src.contains("tang_part[")
+                || src.contains("tang_ctr[")
+            {
+                dv.extend(last_scratch.get(src));
+                last_scratch.insert(src, n);
             }
             dv.retain(|&j| j != n);
             dv.sort_unstable();
@@ -1327,6 +1416,9 @@ impl Program {
                     .min_by_key(|&s| tail[s].map_or(-1, |t| t as i64))
                     .unwrap()
             });
+            // cuBLAS kernels share one workspace (`cuda::blas_on`): all on
+            // the device's stream, so a replay never runs two at once
+            let s = if self.program.kernels[self.order[k]].source.starts_with("// cublas-gemm") { 0 } else { s };
             on[k] = s;
             tail[s] = Some(k);
         }
@@ -1388,6 +1480,37 @@ impl Program {
         let Storage::Cuda { host, .. } = &self.storage else {
             unreachable!()
         };
+        if let Some(call) = crate::cuda::gemm_call(&k.source) {
+            use cudarc::driver::DevicePtr;
+            // reads, then the output
+            let args = &self.args[i];
+            let at = |s: usize| match &host[s] {
+                Some(h) => (h.dev, None),
+                None => {
+                    let (p, guard) = slots[s].device_ptr(stream);
+                    (p, Some(guard))
+                }
+            };
+            let (y, x, out) = (at(args[call[5]]), at(args[call[6]]), at(args[args.len() - 1]));
+            // SAFETY: the planner sized these buffers for this product
+            unsafe { crate::cuda::sgemm(stream, call, y.0, x.0, out.0) };
+            return;
+        }
+        if let Some((call, offs)) = crate::cuda::gemm_batched_call(&k.source) {
+            use cudarc::driver::DevicePtr;
+            let args = &self.args[i];
+            let at = |s: usize| match &host[s] {
+                Some(h) => (h.dev, None),
+                None => {
+                    let (p, guard) = slots[s].device_ptr(stream);
+                    (p, Some(guard))
+                }
+            };
+            let (a, b, out) = (at(args[call[5]]), at(args[call[6]]), at(args[args.len() - 1]));
+            // SAFETY: the planner sized these buffers for this product
+            unsafe { crate::cuda::sgemm_batched(stream, &k.source, call, &offs, a.0, b.0, out.0) };
+            return;
+        }
         let mut launch = stream.launch_builder(&functions[i]);
         for &s in &self.args[i] {
             match &host[s] {
@@ -1396,7 +1519,14 @@ impl Program {
             };
         }
         launch.arg(&k.points);
-        unsafe { launch.launch(cfg) }.expect("launch");
+        unsafe { launch.launch(cfg) }.unwrap_or_else(|e| {
+            panic!(
+                "launch kernel {i} ({} threads, {} points, grid {}): {e:?}",
+                k.workgroup_size,
+                k.points,
+                k.count.div_ceil(k.workgroup_size)
+            )
+        });
     }
 
     /// Read `t` back as f32 (waits for queued work; f16 widened exactly).
@@ -1419,6 +1549,7 @@ impl Program {
                     .memcpy_dtoh(&slots[self.slot_of(t)].slice(0..n), &mut out)
                     .expect("download");
                 d.sync();
+                self.settled();
                 unpack_words(b.format, &out, b.len)
             }
             #[cfg(feature = "opencl")]
@@ -1451,6 +1582,7 @@ impl Program {
                 .expect("download");
         }
         d.sync();
+        self.settled();
         out
     }
 
@@ -1478,6 +1610,114 @@ impl Program {
         }
         .expect("upload");
         d.sync();
+    }
+
+    /// [`read_words`](Self::read_words) of several ranges with one wait
+    /// for the device: the copies are queued into page-locked scratch.
+    #[cfg(feature = "cuda")]
+    pub fn read_words_all(&self, rt: &Runtime, parts: &[(TensorId, std::ops::Range<usize>)]) -> Vec<Vec<f32>> {
+        let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) else {
+            panic!("read_words_all: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        let total: usize = parts.iter().map(|(_, r)| r.len()).sum();
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.as_ref().is_none_or(|s| s.len < total) {
+            *scratch = Some(Staged::new(d, total));
+        }
+        let st = scratch.as_ref().unwrap();
+        let mut at = 0;
+        for (t, range) in parts {
+            let s = self.slot_of(*t);
+            assert!(host[s].is_none(), "read_words of a host-mapped buffer");
+            assert!(range.end <= words(&self.program.buffers[self.buffer_index(*t)]));
+            if range.is_empty() {
+                continue;
+            }
+            let (src, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(st.host.add(at), range.len());
+                cudarc::driver::result::memcpy_dtoh_async(dst, src + (range.start * 4) as u64, d.stream.cu_stream())
+            }
+            .expect("download");
+            at += range.len();
+        }
+        d.sync();
+        self.settled();
+        let all = unsafe { std::slice::from_raw_parts(st.host as *const f32, total) };
+        let mut at = 0;
+        parts
+            .iter()
+            .map(|(_, r)| {
+                at += r.len();
+                all[at - r.len()..at].to_vec()
+            })
+            .collect()
+    }
+
+    /// [`write_words`](Self::write_words) of several ranges with one wait
+    /// for the device.
+    #[cfg(feature = "cuda")]
+    pub fn write_words_all(&self, rt: &Runtime, parts: &[(TensorId, usize, &[f32])]) {
+        let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) else {
+            panic!("write_words_all: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        for (t, offset, data) in parts {
+            let s = self.slot_of(*t);
+            assert!(host[s].is_none(), "write_words of a host-mapped buffer");
+            assert!(offset + data.len() <= words(&self.program.buffers[self.buffer_index(*t)]));
+            if data.is_empty() {
+                continue;
+            }
+            let (dst, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe { cudarc::driver::result::memcpy_htod_async(dst + (offset * 4) as u64, data, d.stream.cu_stream()) }
+                .expect("upload");
+        }
+        // `parts` is borrowed only for this call
+        d.sync();
+        self.settled();
+    }
+
+    /// Device-side copy of `len` storage words of `src`'s tensor `src_t`
+    /// from `src_at` to this program's tensor `dst` at `dst_at` (same
+    /// runtime; queued in order with the kernels, nothing is waited for).
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_words(
+        &self,
+        rt: &Runtime,
+        dst: TensorId,
+        dst_at: usize,
+        src: &Program,
+        src_t: TensorId,
+        src_at: usize,
+        len: usize,
+    ) {
+        let (Runtime::Cuda(d), Storage::Cuda { slots: ds, host: dh, .. }, Storage::Cuda { slots: ss, host: sh, .. }) =
+            (rt, &self.storage, &src.storage)
+        else {
+            panic!("copy_words: CUDA only")
+        };
+        use cudarc::driver::DevicePtr;
+        let (a, b) = (self.slot_of(dst), src.slot_of(src_t));
+        assert!(dh[a].is_none() && sh[b].is_none(), "copy_words of a host-mapped buffer");
+        assert!(dst_at + len <= words(&self.program.buffers[self.buffer_index(dst)]));
+        assert!(src_at + len <= words(&src.program.buffers[src.buffer_index(src_t)]));
+        if len == 0 {
+            return;
+        }
+        let (dp, _a) = ds[a].device_ptr(&d.stream);
+        let (sp, _b) = ss[b].device_ptr(&d.stream);
+        unsafe {
+            cudarc::driver::result::memcpy_dtod_async(
+                dp + (dst_at * 4) as u64,
+                sp + (src_at * 4) as u64,
+                len * 4,
+                d.stream.cu_stream(),
+            )
+        }
+        .expect("dtod");
     }
 
     /// Storage words of `t`'s buffer.
@@ -1554,6 +1794,51 @@ impl Program {
         }
     }
 
+    /// [`write`](Self::write) without the wait (CUDA; elsewhere it is
+    /// `write`): the upload is queued on the stream in order with the
+    /// kernels, from a page-locked copy of `data` the program keeps. A small
+    /// input written before every run (a token) then costs no round trip to
+    /// the device, which on a card shared with another process is a wait
+    /// for the next time slice.
+    pub fn write_queued(&self, rt: &Runtime, t: TensorId, data: &[f32]) {
+        #[cfg(feature = "cuda")]
+        if let (Runtime::Cuda(d), Storage::Cuda { slots, host, .. }) = (rt, &self.storage) {
+            use cudarc::driver::DevicePtr;
+            let b = &self.program.buffers[self.buffer_index(t)];
+            let want = if b.format.is_block() { words(b) } else { b.len };
+            assert_eq!(data.len(), want, "write length");
+            let s = self.slot_of(t);
+            assert!(host[s].is_none(), "write_queued of a host-mapped buffer");
+            let packed = pack_words(b.format, data);
+            let mut staged = self.staged.borrow_mut();
+            let st = staged.entry(s).or_insert_with(|| Staged::new(d, packed.len()));
+            assert_eq!(st.len, packed.len());
+            // the copy queued last may not have read the staging memory yet
+            if st.pending {
+                d.sync();
+            }
+            let (dst, _sync) = slots[s].device_ptr(&d.stream);
+            unsafe {
+                std::ptr::copy_nonoverlapping(packed.as_ptr(), st.host, packed.len());
+                let src = std::slice::from_raw_parts(st.host as *const f32, packed.len());
+                cudarc::driver::result::memcpy_htod_async(dst, src, d.stream.cu_stream())
+            }
+            .expect("upload");
+            st.pending = true;
+            return;
+        }
+        self.write(rt, t, data)
+    }
+
+    /// The stream was waited for: nothing queued by
+    /// [`write_queued`](Self::write_queued) is outstanding.
+    #[cfg(feature = "cuda")]
+    fn settled(&self) {
+        for st in self.staged.borrow_mut().values_mut() {
+            st.pending = false;
+        }
+    }
+
     /// Device-side copy of `src`'s tensor `src_t` into this program's
     /// tensor `dst` (same runtime; queued in order with the kernels).
     pub fn copy(&self, rt: &Runtime, dst: TensorId, src: &Program, src_t: TensorId) {
@@ -1602,6 +1887,22 @@ impl Program {
         }
     }
 
+    /// Key identifying the current CUDA slot/host pointer layout for `graph_cache`.
+    #[cfg(feature = "cuda")]
+    fn cuda_layout_key(
+        slots: &[std::rc::Rc<cudarc::driver::CudaSlice<f32>>],
+        host: &[Option<HostMapped>],
+    ) -> Vec<usize> {
+        slots
+            .iter()
+            .zip(host)
+            .map(|(s, h)| match h {
+                Some(hm) => hm.host as usize,
+                None => std::rc::Rc::as_ptr(s) as usize,
+            })
+            .collect()
+    }
+
     /// Exchange the buffers behind `a` and `b` (same length and format,
     /// neither sharing its slot with another tensor): a step's `p′`
     /// becomes the next step's `p` with no copy. Drops a
@@ -1627,13 +1928,29 @@ impl Program {
             #[cfg(feature = "cuda")]
             Storage::Cuda {
                 slots,
+                host,
                 graph,
                 fused,
                 ..
             } => {
+                const MAX_GRAPH_CACHE: usize = 8;
                 assert!(fused.is_none(), "swap after megakernel");
+                // a graph replays fixed pointers: park it under the layout it
+                // was recorded on, take back one recorded on the new layout
+                let prev = Self::cuda_layout_key(slots, host);
+                if let Some(g) = graph.take() {
+                    self.graph_cache.retain(|(l, _)| *l != prev);
+                    if self.graph_cache.len() >= MAX_GRAPH_CACHE {
+                        self.graph_cache.remove(0);
+                    }
+                    self.graph_cache.push((prev, g));
+                }
                 slots.swap(sa, sb);
-                *graph = None;
+                host.swap(sa, sb);
+                let now = Self::cuda_layout_key(slots, host);
+                if let Some(k) = self.graph_cache.iter().position(|(l, _)| *l == now) {
+                    *graph = Some(self.graph_cache.swap_remove(k).1);
+                }
             }
             #[cfg(feature = "opencl")]
             Storage::OpenCl { .. } => unimplemented!("swap on OpenCL"),
@@ -1921,6 +2238,21 @@ impl Program {
         inputs: &[&[f32]],
         cache: Option<&std::path::Path>,
     ) -> (Self, TuneReport) {
+        // the portable lowering may schedule differently (on CUDA it skips
+        // the FA-2 backward patch, which fuses kernels): when its kernel list
+        // does not line up with the native ones, the first native variant
+        // stands in for it
+        if variants.len() > 1 {
+            let same = variants[0].kernels.len() == variants[1].kernels.len()
+                && variants[0]
+                    .kernels
+                    .iter()
+                    .zip(&variants[1].kernels)
+                    .all(|(a, b)| a.node == b.node);
+            if !same {
+                variants[0] = variants[1].clone();
+            }
+        }
         let n_k = variants[0].kernels.len();
         assert!(variants.iter().all(|p| p.kernels.len() == n_k));
         // per kernel, the variants worth timing: distinct sources only
@@ -2364,6 +2696,508 @@ mod tests {
         prog.run(&rt);
         let want: Vec<f32> = want.iter().zip(&x0).map(|(p, x)| p * x).collect();
         assert_eq!(prog.read(&rt, y), want);
+    }
+
+    /// CUDA: a captured step that swaps its state each run (an optimizer's
+    /// p ↔ p_new) replays one graph per slot layout, and every replay
+    /// computes what a plain launch would.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_graph_survives_ping_pong_swaps() {
+        let Some(rt) = Runtime::cuda_capturable() else { return };
+        let mut g = TensorGraph::new();
+        let p = g.input(&[8]);
+        let x = g.input(&[8]);
+        let y = g.map(&[p, x], |v| v[0] * v[1]).unwrap();
+        let p0: Vec<f32> = (0..8).map(|i| i as f32 * 0.5 - 1.0).collect();
+        let x0: Vec<f32> = (0..8).map(|i| 1.0 + i as f32 * 0.25).collect();
+        let mut prog = Program::compile(&rt, &g, &[y], &[&p0, &x0]);
+        let mut want = p0.clone();
+        let mut captures = 0;
+        for _ in 0..6 {
+            if !prog.has_graph() {
+                prog.capture(&rt);
+                captures += 1;
+            }
+            prog.run(&rt);
+            want = want.iter().zip(&x0).map(|(p, x)| p * x).collect();
+            prog.swap(prog.input(0), y);
+            assert_eq!(prog.read(&rt, prog.input(0)), want);
+        }
+        // the two layouts alternate: two captures, then replays only
+        assert_eq!(captures, 2);
+    }
+
+    /// CUDA: independent same-shape split-K MMA kernels share one compiled
+    /// module's `__device__ tang_partial`/`tang_arrived` scratchpad; a
+    /// multi-stream CUDA Graph DAG must serialize them so they do not race.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_graph_dag_serializes_shared_splitk_scratch() {
+        let Some(rt) = Runtime::cuda_capturable() else { return };
+        // Three independent [256, 768] = [256, 768] @ [768, 768] matmuls (Q, K, V)
+        // sharing the same input X, which triggers split-K tang_partial in mma tiles.
+        let mut g = TensorGraph::new();
+        let x = g.input(&[256, 768]);
+        let wq = g.input(&[768, 768]);
+        let wk = g.input(&[768, 768]);
+        let wv = g.input(&[768, 768]);
+        let q = g.matmul(x, wq).unwrap();
+        let k = g.matmul(x, wk).unwrap();
+        let v = g.matmul(x, wv).unwrap();
+        let out = g.map(&[q, k, v], |a| a[0] + a[1] + a[2]).unwrap();
+        let outs = vec![out];
+        let (cg, outs) = g.substitute_maps(&outs);
+        let (cg, outs) = cg.eliminate_common(&outs);
+        let (mut cg, outs) = cg.split_reduce_dims(&outs);
+        cg.schedule_auto(&outs);
+
+        let fill = |n: usize, s: f32| {
+            (0..n).map(|i| ((i as f32) * s).sin() * 0.05).collect::<Vec<f32>>()
+        };
+        let vx = fill(256 * 768, 0.13);
+        let vw1 = fill(768 * 768, 0.17);
+        let vw2 = fill(768 * 768, 0.23);
+        let vw3 = fill(768 * 768, 0.29);
+
+        let mut prog = Program::compile(&rt, &cg, &outs, &[&vx, &vw1, &vw2, &vw3]);
+        // If any kernel uses tang_partial, verify hazard_deps chains all same-source ones
+        let scratch_pos: Vec<usize> = prog
+            .order
+            .iter()
+            .enumerate()
+            .filter(|&(_, &ki)| prog.program.kernels[ki].source.contains("tang_partial"))
+            .map(|(p, _)| p)
+            .collect();
+        let deps = prog.hazard_deps();
+        for w in scratch_pos.windows(2) {
+            let s0 = &prog.program.kernels[prog.order[w[0]]].source;
+            let s1 = &prog.program.kernels[prog.order[w[1]]].source;
+            if s0 == s1 {
+                assert!(
+                    deps[w[1]].contains(&w[0]),
+                    "same-source tang_partial kernels at {} and {} not serialized in hazard_deps",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+        prog.run(&rt);
+        let want = prog.read(&rt, outs[0]);
+        prog.capture(&rt);
+        for _ in 0..3 {
+            prog.run(&rt);
+            assert_eq!(prog.read(&rt, outs[0]), want);
+        }
+    }
+
+    /// CUDA: `swap` swaps `host`-mapped buffers along with `slots`, and
+    /// `megakernel` clears stale cached CUDA graphs; `graph_cache` is bounded.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_swap_host_and_bounded_graph_cache() {
+        use tang_compile::tensor::cuda_mega::MegaOpts;
+        let Some(rt) = Runtime::cuda_capturable() else { return };
+        // 1) host-mapped input swapped with a device output
+        let mut g = TensorGraph::new();
+        let p = g.input(&[8]);
+        let x = g.input(&[8]);
+        let y = g.map(&[p, x], |v| v[0] + v[1]).unwrap();
+        let p0: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let x0: Vec<f32> = vec![10.0; 8];
+        let wgsl = rt.lower(&g, &[y]);
+        let mut prog = Program::with_host(&rt, wgsl, &[&p0, &x0], &[0]);
+        prog.run(&rt);
+        let y1: Vec<f32> = (0..8).map(|i| i as f32 + 10.0).collect();
+        assert_eq!(prog.read(&rt, y), y1);
+        prog.swap(prog.input(0), y);
+        // after swap, input(0) holds y1 and y holds p0 (the host-mapped buffer!)
+        assert_eq!(prog.read(&rt, prog.input(0)), y1);
+        assert_eq!(prog.read(&rt, y), p0);
+        prog.run(&rt);
+        let y2: Vec<f32> = (0..8).map(|i| i as f32 + 20.0).collect();
+        assert_eq!(prog.read(&rt, y), y2);
+
+        // 2) graph_cache bounded to <= 8 across many distinct swap layouts
+        let mut g2 = TensorGraph::new();
+        let mut ins = Vec::new();
+        for _ in 0..5 {
+            ins.push(g2.input(&[4]));
+        }
+        let s0 = g2.map(&[ins[0], ins[1]], |v| v[0] + v[1]).unwrap();
+        let s1 = g2.map(&[s0, ins[2]], |v| v[0] + v[1]).unwrap();
+        let s2 = g2.map(&[s1, ins[3]], |v| v[0] + v[1]).unwrap();
+        let out = g2.map(&[s2, ins[4]], |v| v[0] + v[1]).unwrap();
+        let data: Vec<Vec<f32>> = (0..5).map(|k| vec![(k + 1) as f32; 4]).collect();
+        let refs: Vec<&[f32]> = data.iter().map(|v| v.as_slice()).collect();
+        let mut p2 = Program::compile(&rt, &g2, &[out], &refs);
+        // Generate > 10 distinct permutations of inputs 0..4 and capture on each
+        let pairs = [(0, 1), (1, 2), (2, 3), (3, 4), (0, 2), (1, 3), (2, 4), (0, 3), (1, 4), (0, 4), (0, 1), (1, 2)];
+        for (a, b) in pairs {
+            p2.capture(&rt);
+            p2.swap(p2.input(a), p2.input(b));
+            assert!(p2.graph_cache.len() <= 8, "graph_cache grew unbounded: {}", p2.graph_cache.len());
+        }
+        // megakernel must clear graph_cache so stale graphs cannot be restored
+        let _ = p2.megakernel(&rt, &MegaOpts::default(), 0, 0);
+        assert!(p2.graph_cache.is_empty());
+    }
+
+    /// CUDA: megakernel with an atomicAdd `index_add` stage must NOT replicate
+    /// the scatter across CTAs and must match plain kernel launches.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_megakernel_index_add_matches_launches() {
+        use tang::Scalar;
+        use tang_compile::tensor::cuda_mega::MegaOpts;
+        use tang_compile::tensor::{Arg, Monoid, View};
+        let Some(rt) = Runtime::cuda() else { return };
+        // out[v, c] = sum_t [h - (v - idx[t])^2 > 0] * grad[t, c], plus a reader y = out * 2
+        let (n_v, t, d) = (16, 32, 8);
+        let mut g = TensorGraph::new();
+        let idx = g.input(&[t]);
+        let grad = g.input(&[t, d]);
+        let iv = g.iota(&[n_v], 0);
+        let scatter = g
+            .comp(
+                &[n_v, d],
+                &[t],
+                vec![
+                    Arg { src: iv, view: View::pick(3, &[Some(0)]) },
+                    Arg { src: idx, view: View::pick(3, &[Some(2)]) },
+                    Arg { src: grad, view: View::pick(3, &[Some(2), Some(1)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| {
+                    let diff = v[0] - v[1];
+                    let cond = tang_expr::ExprId::from_f64(0.25) - diff * diff;
+                    let gate = tang_expr::with_graph(|eg| {
+                        let one = eg.lit(1.0);
+                        let zero = eg.lit(0.0);
+                        eg.select(cond, one, zero)
+                    });
+                    vec![gate * v[2]]
+                },
+            )
+            .unwrap();
+        let y = g
+            .map(&[scatter], |v| v[0] * tang_expr::ExprId::from_f64(2.0))
+            .unwrap();
+        let v_idx: Vec<f32> = (0..t)
+            .map(|i| match i {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                3 => -1.0,
+                4 => n_v as f32,
+                5 => 3.3, // within SqLt(0.25) tolerance of bin 3
+                6 => 3.6, // within SqLt(0.25) tolerance of bin 4
+                _ => (i % n_v) as f32,
+            })
+            .collect();
+        let v_grad: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+
+        // Reference via CPU-equivalent dense math
+        let mut want = vec![0.0f32; n_v * d];
+        for tt in 0..t {
+            let kf = v_idx[tt];
+            for v in 0..n_v {
+                let diff = v as f32 - kf;
+                if 0.25f32 - diff * diff > 0.0f32 {
+                    for c in 0..d {
+                        want[v * d + c] += 2.0 * v_grad[tt * d + c];
+                    }
+                }
+            }
+        }
+
+        // Plain CUDA launch (uses index_add_patch with atomicAdd)
+        let prog_plain = Program::compile(&rt, &g, &[y], &[&v_idx, &v_grad]);
+        assert!(
+            prog_plain.program.kernels.iter().any(|k| k.source.contains("atomicAdd")),
+            "expected index_add_patch to emit atomicAdd"
+        );
+        prog_plain.run(&rt);
+        let got_plain = prog_plain.read(&rt, y);
+
+        // Megakernel with dup=4 (would replicate 1-block scatter ~82x if buggy!)
+        let mut prog_mega = Program::compile(&rt, &g, &[y], &[&v_idx, &v_grad]);
+        let mut opts = MegaOpts::default();
+        opts.dup = 4;
+        let (launches, _, _) = prog_mega.megakernel(&rt, &opts, 0, 0);
+        assert_eq!(launches, 1, "expected all stages fused into 1 megakernel");
+        prog_mega.run(&rt);
+        let got_mega = prog_mega.read(&rt, y);
+
+        for i in 0..want.len() {
+            assert!(
+                (got_plain[i] - want[i]).abs() < 1e-4,
+                "plain mismatch at {i}: {} vs {}",
+                got_plain[i],
+                want[i]
+            );
+            assert!(
+                (got_mega[i] - want[i]).abs() < 1e-4,
+                "mega mismatch at {i}: {} vs {}",
+                got_mega[i],
+                want[i]
+            );
+            assert!(
+                (got_mega[i] - got_plain[i]).abs() < 1e-5,
+                "mega vs plain mismatch at {i}: {} vs {}",
+                got_mega[i],
+                got_plain[i]
+            );
+        }
+    }
+
+    /// CUDA: the index add is taken when the gated coord reaches the sum
+    /// through a reshape of its iota (an embedding backward after `[b, t]`
+    /// beside the table's dims is flattened), and matches the dense sum.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_index_add_through_a_reshaped_iota() {
+        use tang::Scalar;
+        use tang_compile::tensor::{Arg, Monoid, View};
+        let Some(rt) = Runtime::cuda() else { return };
+        // out[v, c] = sum_r [v = idx[r]] * grad[r, c], v read from an iota
+        // over [v, c, a, b] reshaped to [v, c, a·b]
+        let (n_v, a, b, d) = (16, 4, 8, 8);
+        let t = a * b;
+        let mut g = TensorGraph::new();
+        let idx = g.input(&[t]);
+        let grad = g.input(&[t, d]);
+        let iv4 = g.iota(&[n_v, d, a, b], 0);
+        let iv = g.reshape(iv4, &[n_v, d, t]).unwrap();
+        let scatter = g
+            .comp(
+                &[n_v, d],
+                &[t],
+                vec![
+                    Arg { src: iv, view: View::pick(3, &[Some(0), Some(1), Some(2)]) },
+                    Arg { src: idx, view: View::pick(3, &[Some(2)]) },
+                    Arg { src: grad, view: View::pick(3, &[Some(2), Some(1)]) },
+                ],
+                Some(Monoid::sum()),
+                |v| {
+                    let diff = v[0] - v[1];
+                    let cond = tang_expr::ExprId::from_f64(0.25) - diff * diff;
+                    let gate = tang_expr::with_graph(|eg| {
+                        let one = eg.lit(1.0);
+                        let zero = eg.lit(0.0);
+                        eg.select(cond, one, zero)
+                    });
+                    vec![gate * v[2]]
+                },
+            )
+            .unwrap();
+        let v_idx: Vec<f32> = (0..t).map(|i| ((i * 5 + 3) % n_v) as f32).collect();
+        let v_grad: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let mut want = vec![0.0f32; n_v * d];
+        for r in 0..t {
+            for c in 0..d {
+                want[v_idx[r] as usize * d + c] += v_grad[r * d + c];
+            }
+        }
+        let prog = Program::compile(&rt, &g, &[scatter], &[&v_idx, &v_grad]);
+        assert!(
+            prog.program.kernels.iter().any(|k| k.source.contains("atomicAdd")),
+            "expected the index add through the reshaped iota"
+        );
+        prog.run(&rt);
+        let got = prog.read(&rt, scatter);
+        for i in 0..want.len() {
+            assert!((got[i] - want[i]).abs() < 1e-4, "mismatch at {i}: {} vs {}", got[i], want[i]);
+        }
+    }
+
+    /// CUDA: flash attention with an all-masked row must return 0 (finite),
+    /// never uniform weights and never NaN.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_flash_all_masked_row_is_zero_not_nan() {
+        use tang::Scalar;
+        use tang_compile::tensor::{Dim, Monoid};
+        let Some(rt) = Runtime::cuda() else { return };
+        let (t, d) = (64, 64);
+        let mut g = TensorGraph::new();
+        let q = g.input(&[t, d]);
+        let k = g.input(&[t, d]);
+        let v = g.input(&[t, d]);
+        let kt = g.transpose(k, &[1, 0]).unwrap();
+        let raw_s = g.matmul(q, kt).unwrap();
+        let raw_s = g
+            .map(&[raw_s], |x| x[0] * tang_expr::ExprId::from_f64(0.125))
+            .unwrap();
+        // Mask: row 0 is completely masked (-1e30 for all j); rows i>=1 attend to j <= i.
+        let qi = g.iota(&[t, t], 0);
+        let kj = g.iota(&[t, t], 1);
+        let masked_s = g
+            .map(&[raw_s, qi, kj], |x| {
+                let row_ok = x[1] - tang_expr::ExprId::from_f64(0.5);
+                let causal_ok = x[1] - x[2] + tang_expr::ExprId::from_f64(0.5);
+                tang_expr::with_graph(|eg| {
+                    let m = eg.lit(-1e30);
+                    let s1 = eg.select(causal_ok, x[0], m);
+                    eg.select(row_ok, s1, m)
+                })
+            })
+            .unwrap();
+        let m = g.reduce(masked_s, 1, Monoid::max()).unwrap();
+        let mb = g.broadcast(m, &[Dim::Fixed(t), Dim::Fixed(t)]).unwrap();
+        let p = g.map(&[masked_s, mb], |x| (x[0] - x[1]).exp()).unwrap();
+        let l = g.reduce(p, 1, Monoid::sum()).unwrap();
+        let o = g.matmul(p, v).unwrap();
+        let lb = g.broadcast(l, &[Dim::Fixed(t), Dim::Fixed(d)]).unwrap();
+        let out = g.map(&[o, lb], |x| x[0] / x[1]).unwrap();
+        let (cg, outs) = g.substitute_maps(&[out]);
+        let (cg, outs) = cg.stabilize_softmax(&outs);
+        let (cg, outs) = cg.eliminate_common(&outs);
+        let (cg, outs) = cg.merge_siblings(&outs);
+        let (cg, outs) = cg.relayout(&outs);
+        let (cg, outs) = cg.merge_reduce_dims(&outs);
+        let (mut cg, outs) = cg.split_reduce_dims(&outs);
+        cg.schedule_auto(&outs);
+
+        let vq: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.11).sin() * 0.5).collect();
+        let vk: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.17).cos() * 0.5).collect();
+        let vv: Vec<f32> = (0..t * d).map(|i| 1.0 + ((i as f32) * 0.23).sin() * 0.5).collect();
+        let prog = Program::compile(&rt, &cg, &outs, &[&vq, &vk, &vv]);
+        prog.run(&rt);
+        let got = prog.read(&rt, outs[0]);
+        // Row 0 is all-masked: every element must be 0.0 (not NaN, not uniform ~1.0)
+        for c in 0..d {
+            assert!(got[c].is_finite(), "row 0 col {c} is not finite: {}", got[c]);
+            assert!(
+                got[c].abs() < 1e-6,
+                "row 0 col {c} should be 0 (not uniform), got {}",
+                got[c]
+            );
+        }
+        // Row 1 attends to keys 0..=1: verify it is finite and close to 1.0 (V is around 1.0)
+        for c in 0..d {
+            assert!(got[d + c].is_finite() && got[d + c] > 0.4, "row 1 col {c} = {}", got[d + c]);
+        }
+    }
+
+    /// CUDA: FA-2 backward puts dQ in `k.writes` (not `k.reads`), orders
+    /// `zk < k < dQ readers`, and multi-stream CUDA Graph matches non-graph
+    /// and non-FA-2 reference.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_attn_bwd_dq_writes_and_graph_matches() {
+        use tang::Scalar;
+        use tang_compile::tensor::{Dim, Monoid};
+        let Some(rt) = Runtime::cuda_capturable() else { return };
+        let (t, d) = (128, 64);
+        let mut g = TensorGraph::new();
+        let q = g.input(&[t, d]);
+        let k = g.input(&[t, d]);
+        let v = g.input(&[t, d]);
+        let g_out = g.input(&[t, d]);
+        let kt = g.transpose(k, &[1, 0]).unwrap();
+        let scores = g.matmul(q, kt).unwrap();
+        let scores = g
+            .map(&[scores], |x| x[0] * tang_expr::ExprId::from_f64(0.125))
+            .unwrap();
+        let m = g.reduce(scores, 1, Monoid::max()).unwrap();
+        let mb = g.broadcast(m, &[Dim::Fixed(t), Dim::Fixed(t)]).unwrap();
+        let p = g.map(&[scores, mb], |x| (x[0] - x[1]).exp()).unwrap();
+        let l = g.reduce(p, 1, Monoid::sum()).unwrap();
+        let o = g.matmul(p, v).unwrap();
+        let lb = g.broadcast(l, &[Dim::Fixed(t), Dim::Fixed(d)]).unwrap();
+        let out = g.map(&[o, lb], |x| x[0] / x[1]).unwrap();
+        let prod = g.map(&[out, g_out], |x| x[0] * x[1]).unwrap();
+        let loss = g.reduce(prod, 1, Monoid::sum()).unwrap();
+        let loss = g.reduce(loss, 0, Monoid::sum()).unwrap();
+        let grads = g.backward(loss, &[q, k, v]).unwrap();
+        // Add a consumer reading dQ so we verify topo order + multi-stream hazard_deps
+        let dq_scaled = g
+            .map(&[grads[0]], |x| x[0] * tang_expr::ExprId::from_f64(2.0))
+            .unwrap();
+        let outs = vec![dq_scaled, grads[1], grads[2]];
+        let (cg, outs) = g.substitute_maps(&outs);
+        let (cg, outs) = cg.stabilize_softmax(&outs);
+        let (cg, outs) = cg.eliminate_common(&outs);
+        let (cg, outs) = cg.merge_siblings(&outs);
+        let (cg, outs) = cg.relayout(&outs);
+        let (cg, outs) = cg.merge_reduce_dims(&outs);
+        let (mut cg, outs) = cg.split_reduce_dims(&outs);
+        cg.schedule_auto(&outs);
+
+        let vq: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.13).sin() * 0.4).collect();
+        let vk: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.19).cos() * 0.4).collect();
+        let vv: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.29).sin() * 0.4).collect();
+        let vg: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.31).cos() * 0.4).collect();
+
+        // Native program (with FA-2 backward)
+        let wgsl_nat = cg.to_cuda(&outs);
+        // Verify FA-2 kernel puts dQ in `writes` (not `reads`) and precedes every dQ reader
+        let fa_idx = wgsl_nat
+            .kernels
+            .iter()
+            .position(|k| k.source.contains("dqp = "))
+            .expect("expected fused FA-2 backward kernel");
+        let fa_k = &wgsl_nat.kernels[fa_idx];
+        assert_eq!(fa_k.writes.len(), 1, "FA-2 kernel must declare dQ in writes");
+        let dq_node = fa_k.writes[0];
+        assert!(!fa_k.reads.contains(&dq_node), "dQ must not be in reads");
+        let zk_idx = wgsl_nat
+            .kernels
+            .iter()
+            .position(|k| k.node == dq_node)
+            .expect("zero fill for dQ");
+        assert!(zk_idx < fa_idx, "zero fill must precede FA-2 kernel");
+        for (idx, kern) in wgsl_nat.kernels.iter().enumerate() {
+            if kern.reads.contains(&dq_node) {
+                assert!(idx > fa_idx, "dQ reader at {idx} precedes FA-2 kernel at {fa_idx}");
+            }
+        }
+
+        let mut prog_nat = Program::new(&rt, wgsl_nat, &[&vq, &vk, &vv, &vg]);
+        // Verify hazard_deps orders every dQ reader after FA-2 kernel (not just zero fill)
+        let deps = prog_nat.hazard_deps();
+        let fa_pos = prog_nat.order.iter().position(|&i| i == fa_idx).unwrap();
+        let zk_pos = prog_nat.order.iter().position(|&i| i == zk_idx).unwrap();
+        assert!(deps[fa_pos].contains(&zk_pos), "FA-2 must depend on dQ zero fill");
+        for (pos, &ki) in prog_nat.order.iter().enumerate() {
+            if prog_nat.program.kernels[ki].reads.contains(&dq_node) {
+                assert!(deps[pos].contains(&fa_pos), "dQ reader at pos {pos} must depend on FA-2");
+            }
+        }
+
+        // Plain run vs multi-stream CUDA Graph capture run
+        prog_nat.run(&rt);
+        let plain_out: Vec<Vec<f32>> = outs.iter().map(|&o| prog_nat.read(&rt, o)).collect();
+        prog_nat.capture(&rt);
+        prog_nat.run(&rt);
+        let graph_out: Vec<Vec<f32>> = outs.iter().map(|&o| prog_nat.read(&rt, o)).collect();
+
+        // Non-native reference (f32, no FA-2)
+        let prog_ref = Program::new(&rt, cg.to_cuda_with(&outs, false), &[&vq, &vk, &vv, &vg]);
+        prog_ref.run(&rt);
+        let ref_out: Vec<Vec<f32>> = outs.iter().map(|&o| prog_ref.read(&rt, o)).collect();
+
+        for (slot, name) in ["2*dQ", "dK", "dV"].iter().enumerate() {
+            let mut max_ng = 0.0f32;
+            let mut max_ref = 0.0f32;
+            let mut ref_norm = 0.0f32;
+            for i in 0..ref_out[slot].len() {
+                max_ng = max_ng.max((graph_out[slot][i] - plain_out[slot][i]).abs());
+                max_ref = max_ref.max((graph_out[slot][i] - ref_out[slot][i]).abs());
+                ref_norm = ref_norm.max(ref_out[slot][i].abs());
+            }
+            assert!(
+                max_ng <= 1e-4 * ref_norm.max(1e-6),
+                "{name}: graph vs plain diff {max_ng} (norm {ref_norm})"
+            );
+            // FA-2 uses bf16 mma.sync internally (7-bit mantissa) over dP - D
+            // cancellations, so allow bf16-level relative tolerance vs f32 ref
+            assert!(
+                max_ref <= 6e-2 * ref_norm.max(1e-6),
+                "{name}: graph vs f32 ref diff {max_ref} (norm {ref_norm})"
+            );
+        }
     }
 
     /// CUDA: a chain of kernels fused into persistent segments

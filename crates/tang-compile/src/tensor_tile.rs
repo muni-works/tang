@@ -550,6 +550,17 @@ impl Ctx<'_> {
                 // flat index into the storage node's buffer; affine
                 let storage = self.g.storage(TensorId(j as u32)).n();
                 let addr = flat(coords, &fixed(&node.shape));
+                if let Op::Iota(d) = &self.g.nodes[storage].op {
+                    // an index tensor has no buffer: its value is coordinate
+                    // `d` of the flat address
+                    let shape = fixed(&self.g.nodes[storage].shape);
+                    let stride: usize = shape[d + 1..].iter().product();
+                    return Val::Expr(format!(
+                        "f32((u32({}) / {stride}u) % {}u)",
+                        addr.wgsl(),
+                        shape[*d]
+                    ));
+                }
                 Val::Expr(self.buffer_read(storage, addr))
             }
             Op::Comp(c) if self.reads.contains(&j) => {
@@ -629,6 +640,16 @@ impl Ctx<'_> {
                 let mut space: Vec<Sym> = coords[..k].to_vec();
                 space.extend(red_vars.iter().map(|v| Sym::var(v)));
 
+                // this comp's lane split, taken before its args are expanded:
+                // a nested reduction among them would otherwise consume it
+                // and leave every lane summing the whole range
+                let lanes = match self.load_lanes {
+                    Some((node, l)) if node == j => {
+                        self.load_lanes = None;
+                        if c.red.len() == 1 && c.monoid.is_some() { l } else { 1 }
+                    }
+                    _ => 1,
+                };
                 let mut inner = String::new();
                 let arg_vals = self.arg_values(&mut inner, c, &space);
                 let body =
@@ -644,11 +665,6 @@ impl Ctx<'_> {
                     return Val::Arr(format!("v{n}"));
                 };
                 writeln!(out, "var acc{n} = array<f32, {w}>({});", identity(m)).unwrap();
-                let lanes = match self.load_lanes {
-                    Some((node, l)) if node == j && c.red.len() == 1 => l,
-                    _ => 1,
-                };
-                self.load_lanes = None;
                 for (v, ext) in red_vars.iter().zip(fixed(&c.red)) {
                     if lanes > 1 {
                         writeln!(
@@ -720,10 +736,13 @@ impl Ctx<'_> {
                 self.guard = (a.view.guard && direct && pk == src_shape.len())
                     .then(|| (cs.clone(), src_shape.clone()));
                 self.guard_done = false;
-                let v = self.expand(out, a.src.n(), &cs);
+                let memo = self.load_memo.len();
+                let mut stmts = String::new();
+                let v = self.expand(&mut stmts, a.src.n(), &cs);
                 self.guard = None;
                 let v = v.slot(&slot);
                 if !a.view.guard || self.collect || std::mem::take(&mut self.guard_done) {
+                    out.push_str(&stmts);
                     return v;
                 }
                 // zero padding: the (possibly wrapped) read is discarded
@@ -733,7 +752,21 @@ impl Ctx<'_> {
                     .map(|(c, n)| format!("({} < {n}u)", c.wgsl()))
                     .collect::<Vec<_>>()
                     .join(" && ");
-                format!("select(0.0, {v}, {cond})")
+                if stmts.is_empty() {
+                    return format!("select(0.0, {v}, {cond})");
+                }
+                // the inlined source runs statements of its own (a nested
+                // sum): outside the padded range they would read out of
+                // bounds, so they run only inside it. What they declared
+                // is out of scope afterwards.
+                self.load_memo.truncate(memo);
+                let n = self.fresh();
+                writeln!(out, "var g{n}: f32 = 0.0;").unwrap();
+                writeln!(out, "if ({cond}) {{").unwrap();
+                out.push_str(&stmts);
+                writeln!(out, "g{n} = {v};").unwrap();
+                writeln!(out, "}}").unwrap();
+                format!("g{n}")
             })
             .collect()
     }
@@ -1134,7 +1167,14 @@ impl TensorGraph {
                 }
                 l
             });
-            let joins = lanes == 1
+            // coords that can leave the node's range (a padded read at
+            // `i − k`): the value is only used behind a guard, and it is
+            // only computed in range, since its own reads are unchecked
+            let risky = coords
+                .iter()
+                .any(|c| c.offset != 0 || c.terms.values().any(|&v| v < 0));
+            let joins = !risky
+                && lanes == 1
                 && comp_loads
                     .last()
                     .is_some_and(|(r, _, l, _)| *l == 1 && *r == rows);
@@ -1206,6 +1246,18 @@ impl TensorGraph {
                     )
                     .unwrap();
                 }
+            }
+            if risky {
+                let shape = fixed(&ctx.g.nodes[node].shape);
+                let cond = coords
+                    .iter()
+                    .zip(&shape)
+                    .map(|(c, n)| format!("({} < {n}u)", c.wgsl()))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                code = format!("if ({cond}) {{\n{code}}}\n");
+                // what it declared is out of scope for the loads after it
+                ctx.load_memo.clear();
             }
             match comp_loads.last_mut() {
                 Some((r, c, 1, _)) if lanes == 1 && *r == rows => c.push_str(&code),
