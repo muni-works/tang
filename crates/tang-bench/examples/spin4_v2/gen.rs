@@ -7,6 +7,8 @@
 //!
 //! `GEN_MODE`:
 //! - `drawcheck`: the device's sampling against the host's (see `drawcheck`).
+//! - `eval`: multiple-choice items scored by likelihood (`GEN_EVAL=<jsonl>`,
+//!   see `eval`); `evaltok`: the items' token ids, no model (`GEN_OUT=<jsonl>`).
 //! - `step` (default): one program per byte. It takes the byte and the
 //!   carried state of every block and returns the next-byte logits and the
 //!   new state, so a byte costs the same at any length of text. The state of
@@ -672,6 +674,238 @@ fn check(rt: &Runtime, cfg: &Cfg, params: &[Vec<f64>], tok: Option<&Tok>, ctx: u
     println!("check: ok (worst |Δp| {worst_all:.3e}, tolerance {tol:.1e})");
 }
 
+/// One multiple-choice item of an eval file: a line
+/// `{"suite": …, "prompt": …, "options": […], "answer": i}` (other fields
+/// are not read). A special token's name in the text is that token.
+struct Item {
+    suite: String,
+    prompt: Vec<usize>,
+    options: Vec<Vec<usize>>,
+    answer: usize,
+}
+
+fn eval_items(tok: Option<&Tok>) -> Vec<Item> {
+    let path = std::env::var("GEN_EVAL").expect("eval: GEN_EVAL=<jsonl>");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    let items: Vec<Item> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+        .map(|(n, line)| {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{path} line {}: {e}", n + 1));
+            let ids = |t: &serde_json::Value| encode(tok, t.as_str().unwrap_or_else(|| panic!("{path} line {}: text", n + 1)).as_bytes());
+            let options: Vec<Vec<usize>> = v["options"].as_array().expect("options").iter().map(ids).collect();
+            let answer = v["answer"].as_u64().expect("answer") as usize;
+            assert!(answer < options.len() && options.iter().all(|o| !o.is_empty()), "{path} line {}: options", n + 1);
+            Item { suite: v["suite"].as_str().unwrap_or("").to_string(), prompt: ids(&v["prompt"]), options, answer }
+        })
+        .collect();
+    println!("eval: {} items from {path}", items.len());
+    items
+}
+
+/// `evaltok`: per item `{"prompt": [ids], "options": [[ids], …]}` to `GEN_OUT`.
+fn evaltok(tok: Option<&Tok>) {
+    let out: Vec<String> = eval_items(tok)
+        .iter()
+        .map(|it| serde_json::json!({"prompt": it.prompt, "options": it.options}).to_string() + "\n")
+        .collect();
+    let path = std::env::var("GEN_OUT").expect("evaltok: GEN_OUT=<jsonl>");
+    std::fs::write(&path, out.concat()).unwrap();
+    println!("wrote {path}");
+}
+
+/// Log-probability of token `target` under each `(row, target)`'s logits
+/// (`row` of `logits`, `vocab` wide), rows shared out over a few threads.
+fn log_probs(logits: &[f32], vocab: usize, wanted: &[(usize, usize)]) -> Vec<f64> {
+    let one = |&(row, target): &(usize, usize)| {
+        let row = &logits[row * vocab..(row + 1) * vocab];
+        let top = row.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let sum: f64 = row.iter().map(|&v| ((v - top) as f64).exp()).sum();
+        (row[target] - top) as f64 - sum.ln()
+    };
+    std::thread::scope(|sc| {
+        let threads: Vec<_> = wanted.chunks(4).map(|part| sc.spawn(move || part.iter().map(one).collect::<Vec<f64>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    })
+}
+
+/// `eval`: an option's score is the sum of the log-probabilities of its
+/// tokens after the prompt, and the item's pick the option with the
+/// largest (the first of a tie). Per suite: accuracy, its standard error
+/// `sqrt(p(1 − p) / n)` and the chance level (the mean of one over the
+/// number of options). An item whose prompt and longest option are more
+/// than the checkpoint's window (`LM_CTX`) is not scored, and counted.
+///
+/// A prompt runs once, in a lane of the `prompts` program; its last run
+/// gives every option's first token, and each option of more tokens goes
+/// on from a copy of that state in a lane of `options` (`GEN_LANES` of
+/// them, default 32, and half as many prompt lanes). `GEN_EVAL_SHARE=0`:
+/// every option is a stream of its own from the prompt's first token
+/// instead (the same scores, more runs). `GEN_OUT=<json>`: the result.
+fn eval(rt: &Runtime, prompts: &mut Lanes, options: &mut Lanes, fresh: &Lanes, items: &[Item], ctx: usize) {
+    let t0 = Instant::now();
+    let vocab = options.vocab;
+    let share = env_or("GEN_EVAL_SHARE", 1) == 1;
+    let fits = |it: &Item| !it.prompt.is_empty() && it.prompt.len() + it.options.iter().map(|o| o.len()).max().unwrap() <= ctx;
+    let mut scores: Vec<Vec<f64>> = items.iter().map(|it| vec![0.0; it.options.len()]).collect();
+    let (mut runs, mut stepped) = (0usize, 0usize);
+    // items still to start, the longest prompt last (taken first)
+    let mut queue: Vec<usize> = (0..items.len()).filter(|&i| fits(&items[i])).collect();
+    queue.sort_by_key(|&i| items[i].prompt.len());
+    // a prompt lane: its item and how many prompt tokens are in (all of
+    // them: it waits for option lanes, `left` options still to place)
+    let mut pl: Vec<Option<(usize, usize)>> = vec![None; if share { prompts.b } else { 0 }];
+    let mut left: Vec<Vec<usize>> = vec![Vec::new(); pl.len()];
+    // an option lane: (item, option), how many of the stream's tokens are
+    // in, and where the stream starts in prompt + option
+    let mut ol: Vec<Option<((usize, usize), usize)>> = vec![None; options.b];
+    // without sharing: (item, option) streams still to start
+    let mut whole: Vec<(usize, usize)> = Vec::new();
+    if !share {
+        whole = queue.drain(..).flat_map(|i| (0..items[i].options.len()).map(move |o| (i, o))).collect();
+        whole.sort_by_key(|&(i, o)| items[i].prompt.len() + items[i].options[o].len());
+    }
+    // token `n` of the stream of an option lane: the option's alone when
+    // the prompt came as a copied state
+    let offset = |i: usize| if share { items[i].prompt.len() } else { 0 };
+    let token = |(i, o): (usize, usize), n: usize| {
+        let it = &items[i];
+        if n < it.prompt.len() { it.prompt[n] } else { it.options[o][n - it.prompt.len()] }
+    };
+    let len = |(i, o): (usize, usize)| items[i].prompt.len() + items[i].options[o].len();
+    loop {
+        // prompts that are in: their options into free option lanes
+        for p in 0..pl.len() {
+            while let (Some(&o), Some(lane)) = (left[p].last(), ol.iter().position(|a| a.is_none())) {
+                let i = pl[p].unwrap().0;
+                options.take(rt, lane, prompts, p);
+                ol[lane] = Some(((i, o), offset(i)));
+                left[p].pop();
+            }
+            if pl[p].is_some_and(|(i, n)| n == items[i].prompt.len()) && left[p].is_empty() {
+                pl[p] = None;
+            }
+        }
+        for (p, slot) in pl.iter_mut().enumerate().filter(|(_, slot)| slot.is_none()) {
+            let Some(i) = queue.pop() else { break };
+            prompts.take(rt, p, fresh, 0);
+            *slot = Some((i, 0));
+        }
+        for (lane, slot) in ol.iter_mut().enumerate().filter(|(_, slot)| slot.is_none()) {
+            let Some(q) = whole.pop() else { break };
+            options.take(rt, lane, fresh, 0);
+            *slot = Some((q, 0));
+        }
+        if pl.iter().all(|a| a.is_none()) && ol.iter().all(|a| a.is_none()) {
+            break;
+        }
+        // one run of the prompts: a prompt's last token gives each option's first
+        // (only when an option lane is free: with all of them busy the
+        // prompts wait, and more of them go in one run later)
+        let feeding = |a: &Option<(usize, usize)>| a.filter(|&(i, n)| n < items[i].prompt.len());
+        if pl.iter().any(|a| feeding(a).is_some()) && ol.iter().any(|a| a.is_none()) {
+            let fed: Vec<[usize; 1]> = pl.iter().map(|a| [feeding(a).map_or(0, |(i, n)| items[i].prompt[n])]).collect();
+            let work: Vec<Option<&[usize]>> = (0..pl.len()).map(|p| feeding(&pl[p]).map(|_| fed[p].as_slice())).collect();
+            prompts.advance(rt, &work);
+            runs += 1;
+            stepped += work.iter().flatten().count();
+            let last = |a: &Option<(usize, usize)>| feeding(a).is_some_and(|(i, n)| n + 1 == items[i].prompt.len());
+            let logits = pl.iter().any(last).then(|| prompts.logits(rt));
+            let mut wanted: Vec<(usize, usize)> = Vec::new();
+            for (p, _) in pl.iter().enumerate().filter(|(_, a)| last(a)) {
+                wanted.extend(items[pl[p].unwrap().0].options.iter().map(|o| (p, o[0])));
+            }
+            let mut got = logits.map(|l| log_probs(&l, vocab, &wanted)).unwrap_or_default().into_iter();
+            for p in 0..pl.len() {
+                let Some((i, n)) = feeding(&pl[p]) else { continue };
+                pl[p] = Some((i, n + 1));
+                if n + 1 == items[i].prompt.len() {
+                    for (o, opt) in items[i].options.iter().enumerate() {
+                        scores[i][o] += got.next().unwrap();
+                        if opt.len() > 1 {
+                            left[p].push(o);
+                        }
+                    }
+                }
+            }
+        }
+        // one run of the options: every lane's next token, scored when it is an option's
+        if ol.iter().any(|a| a.is_some()) {
+            let fed: Vec<[usize; 1]> = ol.iter().map(|a| [a.map_or(0, |(q, n)| token(q, n))]).collect();
+            let work: Vec<Option<&[usize]>> = (0..ol.len()).map(|l| ol[l].map(|_| fed[l].as_slice())).collect();
+            options.advance(rt, &work);
+            runs += 1;
+            stepped += work.iter().flatten().count();
+            let scored = |a: &Option<((usize, usize), usize)>| a.is_some_and(|((i, _), n)| n + 1 >= items[i].prompt.len());
+            let wanted: Vec<(usize, usize)> =
+                ol.iter().enumerate().filter(|(_, a)| scored(a)).map(|(lane, a)| (lane, a.map(|(q, n)| token(q, n + 1)).unwrap())).collect();
+            let logits = (!wanted.is_empty()).then(|| options.logits(rt));
+            let mut got = logits.map(|l| log_probs(&l, vocab, &wanted)).unwrap_or_default().into_iter();
+            for slot in ol.iter_mut() {
+                let Some((q, n)) = *slot else { continue };
+                if scored(slot) {
+                    scores[q.0][q.1] += got.next().unwrap();
+                }
+                *slot = (n + 2 < len(q)).then_some((q, n + 1));
+            }
+        }
+    }
+    let lanes = options.b;
+    let seconds = t0.elapsed().as_secs_f64();
+    let mut suites: Vec<String> = Vec::new();
+    for it in items {
+        if !suites.contains(&it.suite) {
+            suites.push(it.suite.clone());
+        }
+    }
+    let mut picks: Vec<i64> = Vec::new();
+    let mut total = (0usize, 0usize);
+    let mut rows = Vec::new();
+    for suite in &suites {
+        let (mut n, mut right, mut over, mut chance) = (0usize, 0usize, 0usize, 0.0f64);
+        for (it, sc) in items.iter().zip(&scores).filter(|(it, _)| &it.suite == suite) {
+            if !fits(it) {
+                over += 1;
+                picks.push(-1);
+                continue;
+            }
+            let pick = (0..sc.len()).rev().max_by(|&a, &b| sc[a].total_cmp(&sc[b])).unwrap();
+            picks.push(pick as i64);
+            n += 1;
+            right += (pick == it.answer) as usize;
+            chance += 1.0 / sc.len() as f64;
+        }
+        let acc = right as f64 / n.max(1) as f64;
+        let se = (acc * (1.0 - acc) / n.max(1) as f64).sqrt();
+        println!(
+            "eval {suite}: {right} of {n} right, accuracy {acc:.4} (standard error {se:.4}, chance {:.4}), {over} over {ctx} tokens",
+            chance / n.max(1) as f64
+        );
+        total = (total.0 + n, total.1 + right);
+        rows.push(serde_json::json!({
+            "suite": suite, "items": n, "correct": right, "accuracy": acc, "stderr": se,
+            "chance": chance / n.max(1) as f64, "over_length": over,
+        }));
+    }
+    println!(
+        "eval: {} items in {seconds:.1}s, {runs} runs of {lanes} lanes, {stepped} tokens ({:.0} tokens/s)",
+        total.0,
+        stepped as f64 / seconds
+    );
+    if let Ok(path) = std::env::var("GEN_OUT") {
+        let out = serde_json::json!({
+            "format": "spin eval 1",
+            "weights": std::env::var("LM_LOAD").unwrap_or_default(),
+            "eval": std::env::var("GEN_EVAL").unwrap_or_default(),
+            "window": ctx, "lanes": lanes, "seconds": seconds, "runs": runs, "tokens": stepped,
+            "items": total.0, "correct": total.1, "suites": rows, "picks": picks,
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&out).unwrap() + "\n").unwrap();
+        println!("wrote {path}");
+    }
+}
+
 /// A uniform number in `[0, 1)` as the device takes it.
 fn uniform(rng: &mut Rng) -> f32 {
     (rng.next_f64() as f32).min(1.0 - f32::EPSILON / 2.0)
@@ -758,12 +992,27 @@ pub fn run(cfg: &Cfg) {
     if mode == "tokcheck" {
         return tokcheck(tok.expect("tokcheck: LM_TOK_JSON or LM_TOKENS"));
     }
+    if mode == "evaltok" {
+        return evaltok(tok);
+    }
     assert!(tok.is_some() || crate::vocab() >= 256, "bytes need LM_VOCAB >= 256");
     let params = load(cfg);
     let rt = Runtime::cuda_capturable().expect("needs the CUDA backend (an NVIDIA GPU, --features cuda)");
     println!("backend: {:?} — {}", rt.kind(), rt.name());
     if mode == "check" {
         return check(&rt, cfg, &params, tok, ctx, window);
+    }
+    if mode == "eval" {
+        let items = eval_items(tok);
+        let scfg = spin_config(cfg, ctx, window);
+        let weights = SpinWeights::from_f64(&scfg, &params).unwrap();
+        drop(params);
+        let b: usize = env_or("GEN_LANES", 32);
+        let mut options = lanes(&rt, &scfg, Weights::Host(&weights), b, 1);
+        drop(weights);
+        let mut prompts = lanes(&rt, &scfg, Weights::Of(&options), (b / 2).max(1), 1);
+        let fresh = lanes(&rt, &scfg, Weights::Of(&options), 1, 1);
+        return eval(&rt, &mut prompts, &mut options, &fresh, &items, ctx);
     }
     let prompt: Vec<u8> = match std::env::var("GEN_PROMPT_FILE") {
         Ok(p) => std::fs::read(p).unwrap(),
